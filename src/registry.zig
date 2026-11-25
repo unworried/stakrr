@@ -144,8 +144,18 @@ fn named(a: std.mem.Allocator, name: []const u8) !layout.StackRefs {
     };
 }
 
-fn exists(git: *const Git, name: []const u8) !bool {
-    return try git.readDirectRef(try types.RefName.init(name)) != null;
+/// `<oid>:<file>` of each ref in one Git process; null unless it is a blob.
+/// Values belong to the caller's arena.
+fn readFiles(git: *const Git, refs: []const Git.ExpectedRef, comptime file: []const u8) ![]?[]const u8 {
+    const a = git.allocator;
+    const specs = try a.alloc([]const u8, refs.len);
+    for (refs, specs) |*ref, *spec| spec.* = try std.fmt.allocPrint(a, "{s}:" ++ file, .{ref.oid.hex()});
+    const objects = try git.readObjects(specs);
+    const blobs = try a.alloc(?[]const u8, refs.len);
+    for (objects.objects, blobs) |object, *blob| {
+        blob.* = if (object) |found| if (eql(found.kind, "blob")) found.data else null else null;
+    }
+    return blobs;
 }
 
 /// Whether a stack has a manifest, retained history or a pending publication.
@@ -169,12 +179,9 @@ fn pendingOwner(parent: *const Git, branch: []const u8) !?[]u8 {
     const git = parent.withAllocator(arena.allocator());
     const a = git.allocator;
     const listed = try git.listDirectRefs(layout.transactions_prefix);
-    for (listed.refs) |*ref| {
-        const path = try std.fmt.allocPrint(a, "{s}:transaction.json", .{ref.oid.hex()});
-        const raw = git.outputRaw(&.{ "cat-file", "blob", path }) catch |err| switch (err) {
-            error.GitFailed => continue,
-            else => return err,
-        };
+    const blobs = try readFiles(&git, listed.refs, "transaction.json");
+    for (listed.refs, blobs) |*ref, blob| {
+        const raw = blob orelse continue;
         const Probe = struct { changes: []const struct { name: []const u8, old: ?[]const u8 = null, new: ?[]const u8 = null } };
         const parsed = std.json.parseFromSlice(Probe, a, raw, .{ .ignore_unknown_fields = true }) catch continue;
         for (parsed.value.changes) |change| if (eql(change.name, branch) and !sameOid(change.old, change.new))
@@ -194,12 +201,9 @@ fn sessionOwner(parent: *const Git) !?[]u8 {
     if (listed.refs.len == 0) return null;
     const here = try git.gitDir();
     var found: ?[]const u8 = null;
-    for (listed.refs) |*ref| {
-        const path = try std.fmt.allocPrint(a, "{s}:session.json", .{ref.oid.hex()});
-        const raw = git.outputRaw(&.{ "cat-file", "blob", path }) catch |err| switch (err) {
-            error.GitFailed => continue,
-            else => return err,
-        };
+    const blobs = try readFiles(&git, listed.refs, "session.json");
+    for (listed.refs, blobs) |*ref, blob| {
+        const raw = blob orelse continue;
         const Probe = struct { owner: []const u8, workspace_owner: ?[]const u8 = null };
         const parsed = std.json.parseFromSlice(Probe, a, raw, .{ .ignore_unknown_fields = true }) catch continue;
         const probe = parsed.value;
@@ -256,27 +260,49 @@ pub fn overview(parent: *const Git) !Overview {
     const a = git.allocator;
     const checkouts = try @import("coordination.zig").listCheckouts(&git);
     const summaries = try a.alloc(Summary, idx.entries.len);
-    for (idx.entries, summaries) |*entry, *out| {
+    // Every stack's session and intent ref, then the sessions' phases, read together.
+    const names = try a.alloc(types.RefName, 2 * idx.entries.len);
+    for (idx.entries, 0..) |*entry, i| {
         const refs = try layout.StackRefs.init(a, entry.name);
+        names[2 * i] = try types.RefName.init(refs.session);
+        names[2 * i + 1] = try types.RefName.init(refs.transaction);
+    }
+    const states = try a.alloc(Git.RefState, names.len);
+    try git.readRefStates(names, states);
+    var sessions: std.ArrayList(Git.ExpectedRef) = .empty;
+    for (idx.entries, 0..) |_, i| if (states[2 * i] == .direct)
+        try sessions.append(a, .{ .name = names[2 * i], .oid = states[2 * i].direct });
+    const phases = try readFiles(&git, sessions.items, "session.json");
+    var next_session: usize = 0;
+    for (idx.entries, summaries, 0..) |*entry, *out, i| {
         const layers: []const model.Layer = if (entry.state) |state| state.layers else &.{};
         const layer_names = try a.alloc([]const u8, layers.len);
         for (layers, layer_names) |layer, *name| name.* = layer.branch.name.bytes;
+        const work = try std.fmt.allocPrint(a, layout.branch_prefix ++ "{s}", .{entry.name});
         var worktrees: std.ArrayList([]const u8) = .empty;
         for (checkouts) |checkout| {
             const checked = checkout.branch orelse continue;
-            if (eql(checked, refs.work) or isLayer(entry, checked)) try worktrees.append(a, checkout.path);
+            if (eql(checked, work) or isLayer(entry, checked)) try worktrees.append(a, checkout.path);
         }
+        // A session ref that cannot be read reports as "invalid", never as
+        // an error, so one damaged stack does not hide the others.
+        const session: ?[]const u8 = switch (states[2 * i]) {
+            .absent => null,
+            .symbolic => "invalid",
+            .direct => blk: {
+                const raw = phases[next_session];
+                next_session += 1;
+                break :blk if (raw) |json| sessionPhase(a, json) else "invalid";
+            },
+        };
         out.* = .{
             .name = entry.name,
             .base = if (entry.state) |state| state.base_branch.name.bytes else null,
             .layer_prefix = if (entry.state) |state| state.layer_prefix else null,
             .layers = layer_names,
             .worktrees = worktrees.items,
-            .session = try sessionPhase(&git, refs.session),
-            .pending = exists(&git, refs.transaction) catch |err| switch (err) {
-                error.SymbolicRef => true,
-                else => return err,
-            },
+            .session = session,
+            .pending = states[2 * i + 1] != .absent,
             .valid = entry.state != null,
         };
     }
@@ -289,20 +315,9 @@ fn isLayer(entry: *const Entry, branch: []const u8) bool {
     return false;
 }
 
-/// A session ref that cannot be read reports as "invalid", never as an error,
-/// so one damaged stack does not hide the others.
-fn sessionPhase(git: *const Git, session_ref: []const u8) !?[]const u8 {
-    const oid = (git.readDirectRefAlloc(try types.RefName.init(session_ref)) catch |err| switch (err) {
-        error.SymbolicRef => return "invalid",
-        else => return err,
-    }) orelse return null;
-    const path = try std.fmt.allocPrint(git.allocator, "{s}:session.json", .{oid});
-    const raw = git.outputRaw(&.{ "cat-file", "blob", path }) catch |err| switch (err) {
-        error.GitFailed => return "invalid",
-        else => return err,
-    };
+fn sessionPhase(a: std.mem.Allocator, json: []const u8) []const u8 {
     const Probe = struct { phase: []const u8 };
-    const parsed = std.json.parseFromSlice(Probe, git.allocator, raw, .{ .ignore_unknown_fields = true }) catch return "invalid";
+    const parsed = std.json.parseFromSlice(Probe, a, json, .{ .ignore_unknown_fields = true }) catch return "invalid";
     return parsed.value.phase;
 }
 
