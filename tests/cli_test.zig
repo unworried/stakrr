@@ -3,6 +3,7 @@ const testing = std.testing;
 const Repo = @import("support/repo.zig").Repo;
 const cli = @import("support/cli.zig");
 const Snapshot = @import("support/snapshot.zig").Snapshot;
+const stakrr_lib = @import("stakrr");
 const stakrr = cli.run;
 const stakrrAt = cli.runAt;
 
@@ -451,4 +452,39 @@ test "cli: mutation lock preserves a separate Git directory path ending in a new
     const result = try stakrr(&repo, &.{ "init", "--base", "main" });
     defer result.deinit();
     try testing.expectEqual(@as(?u8, 0), result.code);
+}
+
+/// Git processes `stakrr status` starts, counted from GIT_TRACE.
+fn statusSpawns(repo: *Repo) !usize {
+    const git_dir = try repo.tmp.dir.realPathFileAlloc(testing.io, ".git", testing.allocator);
+    defer testing.allocator.free(git_dir);
+    const trace = try std.fs.path.join(testing.allocator, &.{ git_dir, "status.trace" });
+    defer testing.allocator.free(trace);
+    try repo.env.put("GIT_TRACE", trace);
+    defer _ = repo.env.swapRemove("GIT_TRACE");
+    const status = try stakrr(repo, &.{"status"});
+    defer status.deinit();
+    try testing.expectEqual(@as(?u8, 0), status.code);
+    const log = try std.Io.Dir.cwd().readFileAlloc(testing.io, trace, testing.allocator, .limited(1 << 20));
+    defer testing.allocator.free(log);
+    try std.Io.Dir.cwd().deleteFile(testing.io, trace);
+    return std.mem.count(u8, log, "trace: built-in: git ");
+}
+
+test "cli: status starts a fixed number of git processes, whatever the stack size" {
+    var repo = try Repo.init();
+    defer repo.deinit();
+    testing.allocator.free(try repo.initStack());
+    var counts: [2]usize = undefined;
+    var layers: usize = 0;
+    for (&counts, [_]usize{ 1, 6 }) |*count, target| {
+        while (layers < target) : (layers += 1) {
+            var name: [16]u8 = undefined;
+            testing.allocator.free(try repo.commit("layer"));
+            try stakrr_lib.stack.cut(&repo.git, try std.fmt.bufPrint(&name, "l{d}", .{layers}), null);
+        }
+        count.* = try statusSpawns(&repo);
+    }
+    try testing.expectEqual(counts[0], counts[1]);
+    try testing.expect(counts[1] <= 20);
 }
