@@ -375,6 +375,13 @@ test "cli: stacks and status print parseable json and --stack selects a stack" {
     defer cut.deinit();
     try testing.expectEqual(@as(?u8, 1), cut.code);
     try testing.expect(std.mem.indexOf(u8, cut.stderr, "rolling work branch") != null);
+
+    const cuts = try cli.run(&repo, &.{ "__complete", "cuts" });
+    defer cuts.deinit();
+    try testing.expectEqualStrings("models\napi\n", cuts.stdout);
+    const names = try cli.run(&repo, &.{ "__complete", "stacks" });
+    defer names.deinit();
+    try testing.expectEqualStrings("other\nwork\n", names.stdout);
 }
 
 test "cli: an ambiguous base lists the stacks to choose from" {
@@ -390,6 +397,10 @@ test "cli: an ambiguous base lists the stacks to choose from" {
     try testing.expect(std.mem.indexOf(u8, result.stderr, "pass --stack <name>") != null);
     try testing.expect(std.mem.indexOf(u8, result.stderr, "stakrr --stack other") != null);
     try testing.expect(std.mem.indexOf(u8, result.stderr, "stakrr --stack work") != null);
+    const outside = try cli.run(&repo, &.{ "__complete", "cuts" });
+    defer outside.deinit();
+    try testing.expectEqual(@as(?u8, 0), outside.code);
+    try testing.expectEqualStrings("", outside.stdout);
 }
 
 test "a detached HEAD in a repository without stacks resolves to no stack" {

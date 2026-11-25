@@ -1,17 +1,40 @@
 # Bash completion for stakrr. Source this file from ~/.bashrc.
 
+# Cut and stack names come from stakrr itself, so they follow the selected
+# stack and its layer prefix.
+_stakrr_complete()
+{
+    stakrr ${stack:+--stack "$stack"} __complete "$1" 2>/dev/null
+}
+
 _stakrr()
 {
     local cur=${COMP_WORDS[COMP_CWORD]} prev=${COMP_WORDS[COMP_CWORD-1]}
-    local command=${COMP_WORDS[1]} words='' flag=$prev prefix='' candidate i
+    local command=${COMP_WORDS[1]} words='' flag=$prev prefix='' candidate i stack='' first=2
     COMPREPLY=()
 
-    if (( COMP_CWORD == 1 )); then
-        words='init cut status reset version fix go up down restack continue abort log quit help --help -h --version'
+    # A global --stack selects the stack and is skipped when finding the command.
+    if [[ $command == --stack ]]; then
+        stack=${COMP_WORDS[2]}
+        command=${COMP_WORDS[3]}
+        first=4
+        if (( COMP_CWORD == 2 )); then
+            words=$(_stakrr_complete stacks)
+            command=
+        elif (( COMP_CWORD == 3 )); then
+            command=
+            words='init cut status stacks reset version fix go up down restack continue abort log quit migrate help'
+        fi
+    fi
+
+    if [[ -n $words ]]; then
+        :
+    elif (( COMP_CWORD == 1 )); then
+        words='init cut status stacks reset version fix go up down restack continue abort log quit migrate help --help -h --version --stack'
     else
         # Handle both forms of --option=value, including Bash's default '=' split.
         case $cur in
-            --base=*|--at=*) flag=${cur%%=*}; prefix=$flag=; cur=${cur#*=} ;;
+            --base=*|--at=*|--stack=*) flag=${cur%%=*}; prefix=$flag=; cur=${cur#*=} ;;
             =) cur= ;;
         esac
         if [[ $prev == = && $COMP_CWORD -ge 3 ]]; then
@@ -22,28 +45,34 @@ _stakrr()
             init:--base)
                 words=$(git for-each-ref --format='%(refname:strip=2)' refs/heads/ 2>/dev/null)
                 ;;
+            *:--stack)
+                words=$(_stakrr_complete stacks)
+                ;;
             cut:--at)
                 words="HEAD $(git for-each-ref --format='%(refname:short)' refs/heads/ refs/remotes/ refs/tags/ 2>/dev/null)"
                 ;;
             *)
                 case $command in
                     init)
-                        (( COMP_CWORD == 2 )) && words=--base
+                        words='--base --prefix'
+                        ;;
+                    status|stacks)
+                        words=--json
                         ;;
                     cut)
-                        for ((i=2; i<COMP_CWORD; i++)); do
+                        for ((i=first; i<COMP_CWORD; i++)); do
                             case ${COMP_WORDS[i]} in --at|--at=*) return 0 ;; esac
                         done
                         words=--at
                         ;;
                     go)
-                        (( COMP_CWORD == 2 )) || return 0
-                        words=$(git for-each-ref --format='%(refname:strip=3)' refs/heads/stakrr/ 2>/dev/null)
+                        [[ $prev == go ]] || return 0
+                        words=$(_stakrr_complete cuts)
                         ;;
                     fix)
                         [[ $prev == -m ]] && return 0
                         local layer='' mode=''
-                        for ((i=2; i<COMP_CWORD; i++)); do
+                        for ((i=first; i<COMP_CWORD; i++)); do
                             case ${COMP_WORDS[i]} in
                                 -m) mode=1; ((i++)) ;;
                                 --amend) mode=1 ;;
@@ -53,11 +82,11 @@ _stakrr()
                         done
                         if [[ -z $mode ]]; then words='-m --amend'; fi
                         if [[ -z $layer ]]; then
-                            words="$words $(git for-each-ref --format='%(refname:strip=3)' refs/heads/stakrr/ 2>/dev/null)"
+                            words="$words $(_stakrr_complete cuts)"
                         fi
                         ;;
                     reset)
-                        (( COMP_CWORD == 2 )) && words=--delete-layers
+                        [[ $prev == reset ]] && words=--delete-layers
                         ;;
                 esac
                 ;;

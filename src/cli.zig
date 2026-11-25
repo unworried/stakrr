@@ -12,6 +12,7 @@ pub const Command = union(enum) {
     status: Output,
     stacks: Output,
     migrate,
+    complete: Completion,
     log,
     undo,
     cut: struct { name: []const u8, at: ?[]const u8 = null },
@@ -23,6 +24,9 @@ pub const Command = union(enum) {
 };
 
 pub const Output = struct { json: bool = false };
+
+/// Hidden `__complete` targets for shell completion scripts.
+pub const Completion = enum { cuts, stacks };
 
 pub const ParseError = error{ InvalidArguments, UnknownCommand };
 
@@ -101,6 +105,11 @@ pub fn parseArgs(args: []const []const u8) ParseError!Command {
     if (eql(command, "migrate")) {
         if (rest.len != 0) return error.InvalidArguments;
         return .migrate;
+    }
+
+    if (eql(command, "__complete")) {
+        if (rest.len != 1) return error.InvalidArguments;
+        return .{ .complete = std.meta.stringToEnum(Completion, rest[0]) orelse return error.InvalidArguments };
     }
 
     if (eql(command, "undo")) {
@@ -277,14 +286,18 @@ test "parse: --stack is global and keeps -m messages verbatim" {
     }) |args| try testing.expectError(error.InvalidArguments, parse(testing.allocator, args));
 }
 
-test "parseArgs: stacks, json output and migrate" {
+test "parseArgs: stacks, json output, migrate and completion" {
     try testing.expect((try parseArgs(&.{ "stakrr", "status", "--json" })).status.json);
     try testing.expect(!(try parseArgs(&.{ "stakrr", "stacks" })).stacks.json);
     try testing.expect((try parseArgs(&.{ "stakrr", "stacks", "--json" })).stacks.json);
     try testing.expectEqual(Command.migrate, try parseArgs(&.{ "stakrr", "migrate" }));
+    try testing.expectEqual(Completion.cuts, (try parseArgs(&.{ "stakrr", "__complete", "cuts" })).complete);
+    try testing.expectEqual(Completion.stacks, (try parseArgs(&.{ "stakrr", "__complete", "stacks" })).complete);
     for ([_][]const []const u8{
         &.{ "stakrr", "stacks", "--json", "x" },
         &.{ "stakrr", "migrate", "x" },
+        &.{ "stakrr", "__complete" },
+        &.{ "stakrr", "__complete", "files" },
     }) |args| try testing.expectError(error.InvalidArguments, parseArgs(args));
 }
 
