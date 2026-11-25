@@ -113,7 +113,7 @@ pub fn recover(mutation: *const Mutation) !bool {
 
 fn recoveryPolicy(git: *const Git, intent: Intent) !types.CurrentBranchPolicy {
     const branch = intent.current_branch orelse return .forbid;
-    const owner = try git.path(&.{ "rev-parse", "--absolute-git-dir" });
+    const owner = try git.gitDir();
     if (!std.mem.eql(u8, owner, intent.owner.?)) return .forbid;
     return .{ .allow = try types.BranchRef.init(branch) };
 }
@@ -265,7 +265,7 @@ fn save(git: *const Git, label: []const u8, changes: []const Change, policy: typ
         .changes = changes,
         .tags = tags.items,
         .current_branch = if (allowed) |branch| branch.name.bytes else null,
-        .owner = if (allowed != null) try git.path(&.{ "rev-parse", "--absolute-git-dir" }) else null,
+        .owner = if (allowed != null) try git.gitDir() else null,
     };
     const metadata = try git.writeBlob(try std.json.Stringify.valueAlloc(git.allocator, intent, .{}));
     try entries.append(git.allocator, .{ .name = "transaction.json", .oid = metadata });

@@ -186,7 +186,7 @@ fn sessionOwner(parent: *const Git) !?[]u8 {
     const a = git.allocator;
     const listed = try git.listDirectRefs(layout.sessions_prefix);
     if (listed.refs.len == 0) return null;
-    const here = try git.path(&.{ "rev-parse", "--absolute-git-dir" });
+    const here = try git.gitDir();
     var found: ?[]const u8 = null;
     for (listed.refs) |*ref| {
         const path = try std.fmt.allocPrint(a, "{s}:session.json", .{ref.oid.hex()});

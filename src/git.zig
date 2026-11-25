@@ -52,6 +52,23 @@ pub fn isSafeBranchRef(text: []const u8) bool {
     return true;
 }
 
+/// Facts about one working directory that hold for a whole command, kept so
+/// each is asked of Git once. Values belong to `allocator`, which must outlive
+/// every Git sharing the cache (a command arena). Accessors hand out copies.
+pub const Cache = struct {
+    allocator: Allocator,
+    format: ?types.ObjectFormat = null,
+    work_tree: ?WorkTree = null,
+    common_dir: ?[]const u8 = null,
+    git_dir: ?[]const u8 = null,
+    /// null inside: unknown; null value: no working tree (bare, or the Git dir)
+    toplevel: ??[]const u8 = null,
+    files_refs: ?bool = null,
+    lock_timeout_ms: ?i64 = null,
+
+    const WorkTree = enum { inside, outside, not_repository };
+};
+
 pub const Git = struct {
     allocator: Allocator,
     io: Io,
@@ -67,6 +84,8 @@ pub const Git = struct {
     stack: ?[]const u8 = null,
     /// Stack used only when nothing else resolves one (`STAKRR_STACK`).
     stack_fallback: ?[]const u8 = null,
+    /// Shared by copies with the same `cwd`; see `inDir`.
+    cache: ?*Cache = null,
 
     const stdout_limit = 16 * 1024 * 1024;
     const stderr_limit = 64 * 1024;
@@ -201,6 +220,52 @@ pub const Git = struct {
         return copy;
     }
 
+    /// This Git run from `dir`. The cache describes the old directory, so the
+    /// copy starts without one.
+    pub fn inDir(self: *const Git, dir: Io.Dir) Git {
+        var copy = self.*;
+        copy.cwd = dir;
+        copy.cache = null;
+        return copy;
+    }
+
+    /// Absolute common Git directory, owned by the caller.
+    pub fn commonDir(self: *const Git) ![]u8 {
+        return self.cachedPath("common_dir", &.{ "rev-parse", "--path-format=absolute", "--git-common-dir" });
+    }
+
+    /// Absolute private Git directory of this worktree, owned by the caller.
+    pub fn gitDir(self: *const Git) ![]u8 {
+        return self.cachedPath("git_dir", &.{ "rev-parse", "--absolute-git-dir" });
+    }
+
+    fn cachedPath(self: *const Git, comptime field: []const u8, args: []const []const u8) ![]u8 {
+        if (self.cache) |cache| if (@field(cache, field)) |value| return self.allocator.dupe(u8, value);
+        const value = try self.path(args);
+        errdefer self.allocator.free(value);
+        if (self.cache) |cache| @field(cache, field) = try cache.allocator.dupe(u8, value);
+        return value;
+    }
+
+    /// The working tree root, owned by the caller; null in a bare repository
+    /// or inside the Git directory.
+    pub fn toplevel(self: *const Git) !?[]u8 {
+        if (self.cache) |cache| if (cache.toplevel) |known|
+            return if (known) |value| try self.allocator.dupe(u8, value) else null;
+        const result = try self.run(&.{ "rev-parse", "--show-toplevel" });
+        defer self.freeResult(result);
+        const value: ?[]const u8 = switch (try exitCode(result)) {
+            0 => if (result.stdout.len != 0 and result.stdout[result.stdout.len - 1] == '\n')
+                result.stdout[0 .. result.stdout.len - 1]
+            else
+                return error.InvalidGitOutput,
+            128 => null,
+            else => return self.recordFailure(result.stderr),
+        };
+        if (self.cache) |cache| cache.toplevel = if (value) |root| try cache.allocator.dupe(u8, root) else @as(?[]const u8, null);
+        return if (value) |root| try self.allocator.dupe(u8, root) else null;
+    }
+
     pub fn checkRefFormat(self: *const Git, ref_name: []const u8) !void {
         const result = try self.run(&.{ "check-ref-format", ref_name });
         defer self.freeResult(result);
@@ -300,19 +365,24 @@ pub const Git = struct {
 
     /// require an ordinary git working tree
     pub fn ensureWorkTree(self: *const Git) !void {
-        const result = try self.run(&.{
-            "rev-parse",
-            "--is-inside-work-tree",
-        });
-        defer self.freeResult(result);
-
-        if ((try exitCode(result)) != 0)
-            return error.NotGitRepository;
-
-        const value = std.mem.trim(u8, result.stdout, "\r\n");
-
-        if (!std.mem.eql(u8, value, "true"))
-            return error.NotWorkingTree;
+        const known = if (self.cache) |cache| cache.work_tree else null;
+        const state = known orelse blk: {
+            const result = try self.run(&.{ "rev-parse", "--is-inside-work-tree" });
+            defer self.freeResult(result);
+            const value: Cache.WorkTree = if ((try exitCode(result)) != 0)
+                .not_repository
+            else if (std.mem.eql(u8, std.mem.trim(u8, result.stdout, "\r\n"), "true"))
+                .inside
+            else
+                .outside;
+            if (self.cache) |cache| cache.work_tree = value;
+            break :blk value;
+        };
+        return switch (state) {
+            .inside => {},
+            .outside => error.NotWorkingTree,
+            .not_repository => error.NotGitRepository,
+        };
     }
 
     /// HEAD's immediate symbolic target, without following branch aliases;
@@ -434,11 +504,7 @@ pub const Git = struct {
 
     pub fn listDirectRefs(self: *const Git, prefix: []const u8) !RefList {
         if (!std.mem.startsWith(u8, prefix, "refs/")) return error.InvalidRefName;
-        const storage = try self.configGet("extensions.refStorage");
-        defer if (storage) |name| self.allocator.free(name);
-        if (storage) |name| {
-            if (!std.mem.eql(u8, name, "files")) return error.UnsupportedRefStorage;
-        }
+        try self.requireFilesRefs();
         // Git omits dangling symbolic refs from for-each-ref. Inspect loose
         // names as well, letting Git interpret symbolic-ref candidates.
         const format = try self.objectFormat();
@@ -465,6 +531,30 @@ pub const Git = struct {
         return .{ .raw = raw, .refs = try refs.toOwnedSlice(self.allocator) };
     }
 
+    /// Ref discovery reads loose ref files, so it needs the files backend.
+    fn requireFilesRefs(self: *const Git) !void {
+        const known = if (self.cache) |cache| cache.files_refs else null;
+        const files = known orelse blk: {
+            const storage = try self.configGet("extensions.refStorage");
+            defer if (storage) |name| self.allocator.free(name);
+            const value = if (storage) |name| std.mem.eql(u8, name, "files") else true;
+            if (self.cache) |cache| cache.files_refs = value;
+            break :blk value;
+        };
+        if (!files) return error.UnsupportedRefStorage;
+    }
+
+    /// Where loose refs named `base` live. Branches and stakrr refs are shared
+    /// by every worktree, so they sit in the common directory.
+    fn looseRefPath(self: *const Git, base: []const u8) ![]u8 {
+        if (!std.mem.eql(u8, base, "refs/heads") and !std.mem.startsWith(u8, base, "refs/heads/") and
+            !std.mem.eql(u8, base, "refs/stakrr") and !std.mem.startsWith(u8, base, "refs/stakrr/"))
+            return self.path(&.{ "rev-parse", "--git-path", base });
+        const common = try self.commonDir();
+        defer self.allocator.free(common);
+        return std.fs.path.join(self.allocator, &.{ common, base });
+    }
+
     fn requireDirectLooseRefs(self: *const Git, prefix: []const u8, format: ObjectFormat) !void {
         // Walk only the requested subtree (or its parent for a partial prefix).
         const base = if (std.mem.endsWith(u8, prefix, "/"))
@@ -472,7 +562,7 @@ pub const Git = struct {
         else
             std.fs.path.dirname(prefix) orelse return error.InvalidRefName;
         if (!std.mem.eql(u8, base, "refs")) _ = try RefName.init(base);
-        const root = try self.path(&.{ "rev-parse", "--git-path", base });
+        const root = try self.looseRefPath(base);
         defer self.allocator.free(root);
         const cwd = self.cwd orelse Io.Dir.cwd();
         var dir = cwd.openDir(self.io, root, .{ .iterate = true }) catch |err| switch (err) {
@@ -655,10 +745,13 @@ pub const Git = struct {
 
     pub fn objectFormat(self: *const Git) !ObjectFormat {
         if (self.object_format) |format| return format;
-        const format = try self.output(&.{ "rev-parse", "--show-object-format" });
-        defer self.allocator.free(format);
-        return std.meta.stringToEnum(ObjectFormat, format) orelse
-            error.InvalidGitOutput;
+        if (self.cache) |cache| if (cache.format) |format| return format;
+        const raw = try self.output(&.{ "rev-parse", "--show-object-format" });
+        defer self.allocator.free(raw);
+        const format = std.meta.stringToEnum(ObjectFormat, raw) orelse
+            return error.InvalidGitOutput;
+        if (self.cache) |cache| cache.format = format;
+        return format;
     }
 
     /// Store bytes unchanged and use Git's authoritative object ID.

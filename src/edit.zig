@@ -338,14 +338,14 @@ fn begin(mutation: *const Mutation) !Loaded {
     for (nodes, moved) |*node, oid| node.pending_oid = oid;
     const old = try git.readDirectRefAlloc(try RefName.init(refs.oplog));
     const id = try git.writeBlob(try std.fmt.allocPrint(a, "{s}\n{s}\n{s}\n{s}", .{ snapshot.manifest_oid, edited, origin_oid, old orelse "" }));
-    const common = try git.path(&.{ "rev-parse", "--path-format=absolute", "--git-common-dir" });
+    const common = try git.commonDir();
     var s: Session = .{
         .id = id,
         .oplog_parent = old,
         .owner = try owner(git),
         .origin = origin,
         .origin_oid = origin_oid,
-        .origin_path = try git.path(&.{ "rev-parse", "--show-toplevel" }),
+        .origin_path = (try git.toplevel()) orelse return error.NotWorkingTree,
         .workspace = try std.fs.path.join(a, &.{ common, "stakrr-workspaces", id }),
         .before_manifest = try a.dupe(u8, snapshot.manifest_oid),
         .manifest = try a.dupe(u8, snapshot.manifest_oid),
@@ -371,9 +371,7 @@ fn advance(mutation: *const Mutation, loaded: *Loaded) !void {
 const OpenRepo = struct {
     git: Git,
     fn open(git: *const Git, path: []const u8) !OpenRepo {
-        var copy = git.*;
-        copy.cwd = try std.Io.Dir.cwd().openDir(git.io, path, .{});
-        return .{ .git = copy };
+        return .{ .git = git.inDir(try std.Io.Dir.cwd().openDir(git.io, path, .{})) };
     }
     fn close(self: *OpenRepo) void {
         self.git.cwd.?.close(self.git.io);
@@ -390,8 +388,8 @@ fn openWorkspace(git: *const Git, s: *const Session) !OpenRepo {
     const w = &repo.git;
     const private = try owner(w);
     if (s.workspace_owner) |expected| if (!eql(expected, private)) return error.WorkspaceChanged;
-    const common = try git.path(&.{ "rev-parse", "--path-format=absolute", "--git-common-dir" });
-    const actual_common = try w.path(&.{ "rev-parse", "--path-format=absolute", "--git-common-dir" });
+    const common = try git.commonDir();
+    const actual_common = try w.commonDir();
     const expected_parent = try std.fs.path.join(git.allocator, &.{ common, "worktrees" });
     if (!eql(common, actual_common) or !eql(std.fs.path.dirname(private) orelse "", expected_parent) or !eql(try w.path(&.{ "rev-parse", "--show-toplevel" }), s.workspace)) return error.WorkspaceChanged;
     const locked_path = try std.fs.path.join(git.allocator, &.{ private, "locked" });
@@ -408,8 +406,8 @@ fn openOrigin(git: *const Git, s: *const Session) !OpenRepo {
     var repo = OpenRepo.open(git, s.origin_path) catch return error.WrongEditWorktree;
     errdefer repo.close();
     if (!eql(try owner(&repo.git), s.owner)) return error.WrongEditWorktree;
-    const common = try git.path(&.{ "rev-parse", "--path-format=absolute", "--git-common-dir" });
-    const origin_common = try repo.git.path(&.{ "rev-parse", "--path-format=absolute", "--git-common-dir" });
+    const common = try git.commonDir();
+    const origin_common = try repo.git.commonDir();
     if (!eql(common, origin_common) or !eql(try repo.git.path(&.{ "rev-parse", "--show-toplevel" }), s.origin_path)) return error.WrongEditWorktree;
     return repo;
 }
@@ -707,7 +705,7 @@ fn save(mutation: *const Mutation, s: *const Session, old: ?[]const u8, changes:
     return oid;
 }
 fn owner(git: *const Git) ![]const u8 {
-    return git.path(&.{ "rev-parse", "--absolute-git-dir" });
+    return git.gitDir();
 }
 fn checkOwner(git: *const Git, s: *const Session) !void {
     const actual = try owner(git);

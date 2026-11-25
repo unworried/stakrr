@@ -35,6 +35,7 @@ pub fn main(init: std.process.Init) !void {
     };
 
     var diagnostics: Diagnostics = .{};
+    var cache: stakrr.git.Cache = .{ .allocator = allocator };
     const fallback = env.get("STAKRR_STACK");
     const git = Git{
         .allocator = allocator,
@@ -42,6 +43,7 @@ pub fn main(init: std.process.Init) !void {
         .diagnostics = &diagnostics,
         .stack = invocation.stack,
         .stack_fallback = if (fallback) |name| if (name.len != 0) name else null else null,
+        .cache = &cache,
     };
 
     // Completion output is best effort and never reports errors.

@@ -27,7 +27,7 @@ pub const default_lock_timeout_ms: u32 = 10_000;
 /// An exclusive holder records `holder` (its stack, or "repository") with its
 /// pid and git dir, so a waiter that times out can say who holds the lock.
 pub fn acquireLock(git: *const Git, name: []const u8, mode: std.Io.File.Lock, holder: []const u8) !std.Io.File {
-    const common = try git.path(&.{ "rev-parse", "--path-format=absolute", "--git-common-dir" });
+    const common = try git.commonDir();
     defer git.allocator.free(common);
     const path = try std.fs.path.join(git.allocator, &.{ common, name });
     defer git.allocator.free(path);
@@ -53,7 +53,7 @@ pub fn acquireLock(git: *const Git, name: []const u8, mode: std.Io.File.Lock, ho
 }
 
 fn recordHolder(git: *const Git, file: std.Io.File, holder: []const u8) !void {
-    const dir = try git.path(&.{ "rev-parse", "--absolute-git-dir" });
+    const dir = try git.gitDir();
     defer git.allocator.free(dir);
     const info = try std.fmt.allocPrint(git.allocator, "pid {d}, {s}, git dir {s}", .{ pid(), holder, dir });
     defer git.allocator.free(info);
@@ -84,9 +84,12 @@ pub fn stackLockName(allocator: std.mem.Allocator, stack_name: []const u8) ![]u8
 }
 
 fn lockTimeout(git: *const Git) !i64 {
-    const raw = (try git.configGetEffective("stakrr.lockTimeout")) orelse return default_lock_timeout_ms;
-    defer git.allocator.free(raw);
-    return std.fmt.parseInt(u32, raw, 10) catch error.InvalidGitConfig;
+    if (git.cache) |cache| if (cache.lock_timeout_ms) |ms| return ms;
+    const raw = try git.configGetEffective("stakrr.lockTimeout");
+    defer if (raw) |text| git.allocator.free(text);
+    const ms: i64 = if (raw) |text| std.fmt.parseInt(u32, text, 10) catch return error.InvalidGitConfig else default_lock_timeout_ms;
+    if (git.cache) |cache| cache.lock_timeout_ms = ms;
+    return ms;
 }
 
 /// One `git worktree list` entry. Strings borrow the caller's allocation.
@@ -142,19 +145,9 @@ pub fn requireUnoccupied(git: *const Git, refs: []const []const u8) !void {
 }
 
 fn requireAvailability(git: *const Git, refs: []const []const u8, allow_current: bool) !void {
-    const result = try git.run(&.{ "rev-parse", "--show-toplevel" });
-    defer git.freeResult(result);
-    const here: ?[]const u8 = switch (result.term) {
-        .exited => |code| switch (code) {
-            0 => if (result.stdout.len != 0 and result.stdout[result.stdout.len - 1] == '\n')
-                result.stdout[0 .. result.stdout.len - 1]
-            else
-                return error.InvalidGitOutput,
-            128 => null, // bare repository, or invocation inside its Git directory
-            else => return error.GitFailed,
-        },
-        else => return error.GitTerminated,
-    };
+    // null in a bare repository, or when invoked inside its Git directory
+    const here = try git.toplevel();
+    defer if (here) |root| git.allocator.free(root);
     const worktrees = try git.outputRaw(&.{ "worktree", "list", "--porcelain", "-z" });
     defer git.allocator.free(worktrees);
     var fields = std.mem.splitScalar(u8, worktrees, 0);
@@ -166,9 +159,9 @@ fn requireAvailability(git: *const Git, refs: []const []const u8, allow_current:
             // Git lists main first, but a separate Git directory can make its
             // displayed path differ from the actual working tree root.
             if (first and !own and here != null) {
-                const private = try git.path(&.{ "rev-parse", "--absolute-git-dir" });
+                const private = try git.gitDir();
                 defer git.allocator.free(private);
-                const common = try git.path(&.{ "rev-parse", "--path-format=absolute", "--git-common-dir" });
+                const common = try git.commonDir();
                 defer git.allocator.free(common);
                 own = std.mem.eql(u8, private, common);
             }
@@ -193,11 +186,13 @@ pub fn requireNoGitOperation(git: *const Git, options: OperationOptions) !void {
             return error.GitOperationInProgress;
         }
     }
+    // These operation files are private to each worktree's Git directory.
+    const private = try git.gitDir();
+    defer git.allocator.free(private);
     for ([_][]const u8{ "MERGE_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer" }) |name| {
-        const path = try git.path(&.{ "rev-parse", "--git-path", name });
+        const path = try std.fs.path.join(git.allocator, &.{ private, name });
         defer git.allocator.free(path);
-        const dir = git.cwd orelse std.Io.Dir.cwd();
-        dir.access(git.io, path, .{}) catch |err| switch (err) {
+        std.Io.Dir.cwd().access(git.io, path, .{}) catch |err| switch (err) {
             error.FileNotFound => continue,
             else => return err,
         };
