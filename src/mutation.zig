@@ -1,24 +1,41 @@
-//! A repository mutation owns the common lock from recovery through publication.
+//! A mutation owns the common lock from recovery through publication.
 const std = @import("std");
 const Git = @import("git.zig").Git;
 const types = @import("git_types.zig");
 const coordination = @import("coordination.zig");
 const journal = @import("ref_transaction.zig");
 const layout = @import("layout.zig");
+const registry = @import("registry.zig");
 
-pub const Kind = enum { stack, edit, refs };
+/// `stack` refuses a pending restack of its stack; `edit` may resume one;
+/// `init` targets the stack named by the current branch; `refs` is
+/// repository-level and owns no stack.
+pub const Kind = enum { stack, edit, init, refs };
 
 pub const Mutation = struct {
     git: Git,
     lock: std.Io.File,
+    /// owned with the Git allocator; null for repository-level mutations
+    refs: ?layout.StackRefs = null,
     recovered: bool,
 
     pub fn repo(self: *const Mutation) *const Git {
         return &self.git;
     }
 
+    /// The locked stack's ref names. Repository-level mutations have none.
+    pub fn stackRefs(self: *const Mutation) *const layout.StackRefs {
+        return &self.refs.?;
+    }
+
+    /// The write-ahead intent ref this mutation journals through.
+    pub fn intent(self: *const Mutation) []const u8 {
+        return if (self.refs) |*refs| refs.transaction else layout.transaction_ref;
+    }
+
     pub fn deinit(self: *Mutation) void {
         self.lock.close(self.git.io);
+        if (self.refs) |*refs| refs.deinit(self.git.allocator);
         self.* = undefined;
     }
 
@@ -73,12 +90,36 @@ pub fn begin(original: *const Git, kind: Kind) !Mutation {
     if (kind != .refs) try original.ensureWorkTree();
     var git = original.*;
     git.object_format = try original.objectFormat();
+    if (kind == .refs) return beginRepo(&git);
+    // Resolve before locking: the stack name selects the stack lock.
+    var refs = switch (kind) {
+        .init => blk: {
+            const work = try git.currentBranchAlloc();
+            defer git.allocator.free(work);
+            break :blk try layout.StackRefs.forBranch(git.allocator, work);
+        },
+        else => try registry.resolve(&git),
+    };
+    errdefer refs.deinit(git.allocator);
     const lock = try coordination.acquireLock(&git);
     errdefer lock.close(git.io);
+    if (try registry.hasLegacyState(&git)) return error.LegacyStateFound;
+    // One lock covers the repository: recover its pending intent, then the stack's.
     var mutation: Mutation = .{ .git = git, .lock = lock, .recovered = false };
     mutation.recovered = try journal.recover(&mutation);
-    if (kind == .stack and try git.readDirectRef(try types.RefName.init(layout.session_ref)) != null)
+    mutation.refs = refs;
+    mutation.recovered = try journal.recover(&mutation) or mutation.recovered;
+    if (kind != .edit and try git.readDirectRef(try types.RefName.init(refs.session)) != null)
         return error.EditInProgress;
+    return mutation;
+}
+
+/// Repository-level writes own no stack.
+fn beginRepo(git: *const Git) !Mutation {
+    const lock = try coordination.acquireLock(git);
+    errdefer lock.close(git.io);
+    var mutation: Mutation = .{ .git = git.*, .lock = lock, .recovered = false };
+    mutation.recovered = try journal.recover(&mutation);
     return mutation;
 }
 

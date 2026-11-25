@@ -1,7 +1,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const layout = @import("layout.zig");
 const types = @import("git_types.zig");
 pub const RefName = types.RefName;
 pub const BranchRef = types.BranchRef;
@@ -63,6 +62,11 @@ pub const Git = struct {
     object_format: ?types.ObjectFormat = null,
     /// Dedicated replay workspace: isolate checkout behavior from repository preferences.
     isolated_workspace: bool = false,
+    /// Explicitly selected stack (`--stack`). Null resolves the stack from
+    /// HEAD or the replay workspace; see registry.zig.
+    stack: ?[]const u8 = null,
+    /// Stack used only when nothing else resolves one (`STAKRR_STACK`).
+    stack_fallback: ?[]const u8 = null,
 
     const stdout_limit = 16 * 1024 * 1024;
     const stderr_limit = 64 * 1024;
@@ -504,10 +508,6 @@ pub const Git = struct {
 
     pub const ExpectedRef = types.ExpectedRef;
     pub const RefUpdate = types.RefUpdate;
-
-    pub fn requireNoPendingTransaction(self: *const Git) !void {
-        return @import("ref_transaction.zig").requirePublished(self);
-    }
 
     pub fn parseOid(self: *const Git, hex: []const u8) !Oid {
         return Oid.init(try self.objectFormat(), hex);

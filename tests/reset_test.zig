@@ -2,9 +2,10 @@ const std = @import("std");
 const testing = std.testing;
 const stack = @import("stakrr").stack;
 const Repo = @import("support/repo.zig").Repo;
+const stack_refs = @import("support/stack_refs.zig");
 
 test "reset refuses symbolic stakrr refs without changing refs or config" {
-    for ([_][]const u8{ "refs/stakrr/state", "refs/heads/stakrr/p1" }) |ref_name| {
+    for ([_][]const u8{ stack_refs.manifest, "refs/heads/stakrr/p1" }) |ref_name| {
         var repo = try Repo.init();
         defer repo.deinit();
 
@@ -54,7 +55,7 @@ test "reset on an uninitialized repository reports NotInitialized" {
     );
 }
 
-test "reset keeps layers by default and blocks re-init until they go" {
+test "reset keeps layers by default; re-init works but cannot reuse their names" {
     var repo = try Repo.init();
     defer repo.deinit();
 
@@ -70,16 +71,19 @@ test "reset keeps layers by default and blocks re-init until they go" {
     try testing.expectEqual(@as(usize, 0), result.deleted_layers);
 
     try testing.expect(try repo.hasRef("refs/heads/stakrr/p1"));
-    try repo.expectNoRef("refs/stakrr/state");
+    try repo.expectNoRef(stack_refs.manifest);
+    try testing.expect(try repo.hasRef(stack_refs.oplog));
 
     try testing.expectError(
         error.NotInitialized,
         stack.inspect(&repo.git),
     );
-    try testing.expectError(
-        error.ExistingStackRefs,
-        stack.initStack(&repo.git, "main"),
-    );
+    // kept branches are no longer stack members, so they do not block init
+    try stack.initStack(&repo.git, "main");
+    const c = try repo.commit("C");
+    defer testing.allocator.free(c);
+    try testing.expectError(error.BranchExists, stack.cut(&repo.git, "p1", null));
+    try stack.cut(&repo.git, "p2", null);
 }
 
 test "reset --delete-layers allows a clean re-init" {
@@ -127,7 +131,7 @@ test "reset refuses to delete a checked-out layer" {
         error.LayerCheckedOut,
         stack.reset(&repo.git, .{ .delete_layers = true }),
     );
-    try testing.expect(try repo.hasRef("refs/stakrr/state"));
+    try testing.expect(try repo.hasRef(stack_refs.manifest));
 }
 
 test "reset refuses to delete a layer checked out in another worktree" {

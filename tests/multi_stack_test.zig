@@ -1,0 +1,304 @@
+//! Several stacks in one repository: one per linked worktree, each named by
+//! its work branch, with exclusive branch ownership and independent sessions.
+const std = @import("std");
+const testing = std.testing;
+const stakrr = @import("stakrr");
+const stack = stakrr.stack;
+const edit = stakrr.edit;
+const registry = stakrr.registry;
+const Git = stakrr.git.Git;
+const Repo = @import("support/repo.zig").Repo;
+const fixture = @import("support/edit_fixture.zig");
+const cli = @import("support/cli.zig");
+const stack_refs = @import("support/stack_refs.zig");
+
+/// A second worktree at .git/<path> on a new branch from main. The caller
+/// closes the returned Git's cwd.
+fn worktree(repo: *const Repo, path: []const u8, branch: []const u8) !Git {
+    const metadata_path = try std.fmt.allocPrint(testing.allocator, ".git/{s}", .{path});
+    defer testing.allocator.free(metadata_path);
+    try repo.exec(&.{ "worktree", "add", "-q", "-b", branch, metadata_path, "main" });
+    var git = repo.git;
+    git.cwd = try repo.tmp.dir.openDir(testing.io, metadata_path, .{});
+    return git;
+}
+
+fn commit(git: *const Git, message: []const u8) !void {
+    try git.exec(&.{ "commit", "-q", "--allow-empty", "-m", message });
+}
+
+/// Stack `other` in its own worktree, with one layer cut under `prefix`:
+/// `models`, or `other-models` beside the fixture's default prefix.
+fn secondStack(repo: *const Repo, prefix: []const u8) !Git {
+    const other = try worktree(repo, "other", "other");
+    try commit(&other, "other layer");
+    try stack.initStackWith(&other, .{ .base = "main", .prefix = prefix });
+    try stack.cut(&other, if (std.mem.eql(u8, prefix, "stakrr/")) "other-models" else "models", null);
+    try commit(&other, "other rolling");
+    return other;
+}
+
+fn expectLayers(git: *const Git, expected: []const []const u8) !void {
+    var snapshot = try stack.inspect(git);
+    defer snapshot.deinit();
+    try testing.expectEqual(expected.len, snapshot.layers.len);
+    for (snapshot.layers, expected) |layer, name| try testing.expectEqualStrings(name, layer.ref_name);
+}
+
+test "worktrees keep independent stacks with the same cut names under different prefixes" {
+    var repo = try Repo.init();
+    defer repo.deinit();
+    try fixture.setup(&repo);
+    const other = try secondStack(&repo, "jack/");
+    defer other.cwd.?.close(testing.io);
+
+    try expectLayers(&repo.git, &.{ "refs/heads/stakrr/models", "refs/heads/stakrr/api" });
+    try expectLayers(&other, &.{"refs/heads/jack/models"});
+    try testing.expect(try repo.hasRef(stack_refs.manifest));
+    try testing.expect(try repo.hasRef("refs/stakrr/stacks/other"));
+
+    var view = try stack.observe(&other);
+    defer view.deinit();
+    try testing.expectEqualStrings("other", view.stack);
+    try testing.expectEqualStrings("jack/", view.state.?.layer_prefix);
+    try testing.expectEqual(@as(usize, 0), view.issues.len);
+
+    var stacks = try registry.index(&repo.git);
+    defer stacks.deinit();
+    try testing.expectEqual(@as(usize, 2), stacks.entries.len);
+    try testing.expectEqualStrings("other", stacks.entries[0].name);
+    try testing.expectEqualStrings("work", stacks.entries[1].name);
+    for (stacks.entries) |entry| try testing.expect(entry.state != null);
+}
+
+test "a pending restack blocks only its own stack, and other stacks' cuts are not drift" {
+    var repo = try Repo.init();
+    defer repo.deinit();
+    try fixture.conflictSetup(&repo);
+    // the same default prefix as the paused stack
+    const other = try secondStack(&repo, "stakrr/");
+    defer other.cwd.?.close(testing.io);
+    try testing.expectError(error.ReplayConflict, edit.run(&repo.git, .restack));
+    var workspace = try fixture.workspace(&repo);
+    defer workspace.tmp.dir.close(testing.io);
+
+    try testing.expectError(error.EditInProgress, stack.cut(&repo.git, "new", null));
+    try commit(&other, "more other work");
+    try stack.cut(&other, "second", null);
+    try testing.expect(try stack.navigate(&other, .down));
+    try testing.expect(try stack.navigate(&other, .up));
+    try expectLayers(&other, &.{ "refs/heads/stakrr/other-models", "refs/heads/stakrr/second" });
+
+    try workspace.exec(&.{ "checkout", "--ours", "shared" });
+    try workspace.exec(&.{ "add", "shared" });
+    try edit.run(&repo.git, .continue_edit);
+    try fixture.validConflict(&repo);
+    try fixture.noSession(&repo);
+    _ = try stack.reset(&other, .{ .delete_layers = true });
+    try fixture.validConflict(&repo);
+}
+
+test "an interrupted fix in one stack does not block another" {
+    var repo = try Repo.init();
+    defer repo.deinit();
+    try fixture.setup(&repo);
+    const other = try secondStack(&repo, "jack/");
+    defer other.cwd.?.close(testing.io);
+    try repo.write("model", "fixed\n");
+    try repo.exec(&.{ "add", "model" });
+    try cli.installFaultShim(&repo);
+    try repo.env.put("STAKRR_TEST_PARTIAL_LABEL", "stakrr: fix");
+    const stopped = try cli.run(&repo, &.{ "fix", "models", "-m", "fix" });
+    defer stopped.deinit();
+    try stopped.expectKilled();
+    _ = repo.env.swapRemove("STAKRR_TEST_PARTIAL_LABEL");
+    try testing.expect(try repo.hasRef(stack_refs.transaction));
+
+    var view = try stack.observe(&other);
+    defer view.deinit();
+    try testing.expectEqual(@as(usize, 0), view.issues.len);
+    try commit(&other, "independent");
+    try stack.cut(&other, "api", null);
+    try testing.expect(try repo.hasRef(stack_refs.transaction));
+
+    try cli.expectSuccess(&repo, &.{"continue"});
+    try repo.expectNoRef(stack_refs.transaction);
+    try fixture.valid(&repo);
+}
+
+test "branch ownership is exclusive across stacks" {
+    var repo = try Repo.init();
+    defer repo.deinit();
+    try fixture.setup(&repo);
+    const other = try secondStack(&repo, "jack/");
+    defer other.cwd.?.close(testing.io);
+
+    // a layer name another stack already owns, through a shared prefix
+    const third = try worktree(&repo, "third", "third");
+    defer third.cwd.?.close(testing.io);
+    try commit(&third, "third layer");
+    try stack.initStackWith(&third, .{ .base = "main", .prefix = "stakrr/" });
+    try testing.expectError(error.BranchInOtherStack, stack.cut(&third, "models", null));
+    try testing.expectError(error.BranchInOtherStack, stack.cut(&third, "models/child", null));
+    try stack.cut(&third, "own", null);
+
+    // another stack's layer cannot become a work branch
+    try third.exec(&.{ "switch", "-q", "--detach" });
+    try third.exec(&.{ "switch", "-q", "jack/models" });
+    try testing.expectError(error.BranchInOtherStack, stack.initStack(&third, "main"));
+
+    // a stale manifest still claims its name against Git's D/F rule
+    try third.exec(&.{ "switch", "-q", "-c", "jack/a", "main" });
+    try commit(&third, "a");
+    try stack.initStack(&third, "main");
+    try third.exec(&.{ "switch", "-q", "--detach" });
+    try repo.exec(&.{ "branch", "-D", "jack/a" });
+    try third.exec(&.{ "switch", "-q", "-c", "jack/a/b", "main" });
+    try commit(&third, "b");
+    try testing.expectError(error.StackNameConflict, stack.initStack(&third, "main"));
+}
+
+test "a corrupt manifest leaves other stacks usable" {
+    var repo = try Repo.init();
+    defer repo.deinit();
+    try fixture.setup(&repo);
+    const other = try secondStack(&repo, "jack/");
+    defer other.cwd.?.close(testing.io);
+    const blob = try repo.git.writeBlob("corrupt");
+    defer testing.allocator.free(blob);
+    try repo.exec(&.{ "update-ref", "refs/stakrr/stacks/other", blob });
+    try commit(&repo.git, "more work");
+    try stack.cut(&repo.git, "more", null);
+    try testing.expectError(error.InvalidManifest, stack.inspect(&other));
+    var stacks = try registry.index(&repo.git);
+    defer stacks.deinit();
+    try testing.expect(stacks.entries[0].state == null);
+    try testing.expect(stacks.entries[1].state != null);
+}
+
+test "the stack resolves from layers, a lone base, workspaces, --stack and the fallback" {
+    var repo = try Repo.init();
+    defer repo.deinit();
+    try fixture.setup(&repo);
+    const plain = try worktree(&repo, "plain", "plain");
+    defer plain.cwd.?.close(testing.io);
+    try plain.exec(&.{ "switch", "-q", "main" });
+
+    // the base of exactly one stack, and a layer branch
+    try expectLayers(&plain, &.{ "refs/heads/stakrr/models", "refs/heads/stakrr/api" });
+    try plain.exec(&.{ "switch", "-q", "stakrr/models" });
+    try expectLayers(&plain, &.{ "refs/heads/stakrr/models", "refs/heads/stakrr/api" });
+    try plain.exec(&.{ "switch", "-q", "main" });
+
+    const other = try secondStack(&repo, "jack/");
+    defer other.cwd.?.close(testing.io);
+    try testing.expectError(error.AmbiguousStack, stack.inspect(&plain));
+    var named = plain;
+    named.stack = "other";
+    try expectLayers(&named, &.{"refs/heads/jack/models"});
+    named.stack = "-bad";
+    try testing.expectError(error.InvalidStackName, stack.inspect(&named));
+    named.stack = "missing";
+    try testing.expectError(error.NotInitialized, stack.inspect(&named));
+
+    // the fallback applies only when nothing else resolves
+    var fallback = other;
+    fallback.stack_fallback = "work";
+    try expectLayers(&fallback, &.{"refs/heads/jack/models"});
+    fallback = plain;
+    fallback.stack_fallback = "work";
+    try testing.expectError(error.AmbiguousStack, stack.inspect(&fallback));
+    try plain.exec(&.{ "switch", "-q", "--detach" });
+    try testing.expectError(error.AmbiguousStack, stack.inspect(&plain));
+    try expectLayers(&fallback, &.{ "refs/heads/stakrr/models", "refs/heads/stakrr/api" });
+}
+
+test "a replay workspace resolves to its session's stack" {
+    var repo = try Repo.init();
+    defer repo.deinit();
+    try fixture.conflictSetup(&repo);
+    const other = try secondStack(&repo, "jack/");
+    defer other.cwd.?.close(testing.io);
+    try testing.expectError(error.ReplayConflict, edit.run(&repo.git, .restack));
+    var workspace = try fixture.workspace(&repo);
+    defer workspace.tmp.dir.close(testing.io);
+    var status = (try edit.readStatus(&workspace.git)).?;
+    defer status.deinit();
+    try testing.expectEqualStrings("work", status.stack);
+    try workspace.exec(&.{ "checkout", "--ours", "shared" });
+    try workspace.exec(&.{ "add", "shared" });
+    try edit.run(&workspace.git, .continue_edit);
+    try fixture.validConflict(&repo);
+}
+
+test "layer prefixes come from init or stakrr.prefix and are fixed per stack" {
+    var repo = try Repo.init();
+    defer repo.deinit();
+    testing.allocator.free(try repo.commit("base"));
+    try repo.exec(&.{ "switch", "-q", "-c", "jack/feature" });
+    try repo.exec(&.{ "config", "stakrr.prefix", "jack/" });
+    try stack.initStack(&repo.git, "main");
+    testing.allocator.free(try repo.commit("api"));
+    const branch = try stack.cutLayer(&repo.git, "api", null);
+    defer testing.allocator.free(branch);
+    try testing.expectEqualStrings("refs/heads/jack/api", branch);
+
+    // a later config change does not move existing stacks
+    try repo.exec(&.{ "config", "stakrr.prefix", "other/" });
+    testing.allocator.free(try repo.commit("ui"));
+    try stack.cut(&repo.git, "ui", null);
+    try testing.expect(try repo.hasRef("refs/heads/jack/ui"));
+    try repo.write("api-file", "fixed\n");
+    try repo.exec(&.{ "add", "api-file" });
+    var fixed = try stakrr.fix.fix(&repo.git, .{ .layer = "api", .how = .{ .message = "fix api" } });
+    defer fixed.deinit(testing.allocator);
+    try testing.expectEqualStrings("api", fixed.layer);
+    try testing.expectEqualStrings("jack/api", fixed.branch);
+    try stack.go(&repo.git, "api");
+    try repo.expectOutput(&.{ "symbolic-ref", "HEAD" }, "refs/heads/jack/api");
+    try stack.go(&repo.git, "jack/ui");
+    try repo.expectOutput(&.{ "symbolic-ref", "HEAD" }, "refs/heads/jack/ui");
+}
+
+test "an empty prefix cuts bare names and invalid prefixes write nothing" {
+    var repo = try Repo.init();
+    defer repo.deinit();
+    testing.allocator.free(try repo.initWork());
+    for ([_][]const u8{ "a..b", "x.lock/", "a b", ".x", "/" }) |prefix| {
+        try testing.expectError(error.InvalidLayerPrefix, stack.initStackWith(&repo.git, .{ .base = "main", .prefix = prefix }));
+        try repo.expectNoRef(stack_refs.manifest);
+    }
+    try stack.initStackWith(&repo.git, .{ .base = "main", .prefix = "" });
+    testing.allocator.free(try repo.commit("models"));
+    try stack.cut(&repo.git, "models", null);
+    try testing.expect(try repo.hasRef("refs/heads/models"));
+    testing.allocator.free(try repo.commit("work again"));
+    // the work branch itself is not a cut name
+    try testing.expectError(error.LayerExists, stack.cut(&repo.git, "work", null));
+    try testing.expectError(error.LayerExists, stack.cut(&repo.git, "main", null));
+}
+
+test "cli: an ambiguous base lists the stacks to choose from" {
+    var repo = try Repo.init();
+    defer repo.deinit();
+    try fixture.setup(&repo);
+    const other = try secondStack(&repo, "jack/");
+    defer other.cwd.?.close(testing.io);
+    try repo.exec(&.{ "switch", "-q", "main" });
+    const result = try cli.run(&repo, &.{"status"});
+    defer result.deinit();
+    try testing.expectEqual(@as(?u8, 1), result.code);
+    try testing.expect(std.mem.indexOf(u8, result.stderr, "pass --stack <name>") != null);
+    try testing.expect(std.mem.indexOf(u8, result.stderr, "stakrr --stack other") != null);
+    try testing.expect(std.mem.indexOf(u8, result.stderr, "stakrr --stack work") != null);
+}
+
+test "a detached HEAD in a repository without stacks resolves to no stack" {
+    var repo = try Repo.init();
+    defer repo.deinit();
+    testing.allocator.free(try repo.commit("base"));
+    try repo.exec(&.{ "switch", "-q", "--detach" });
+    try testing.expectError(error.NoStack, stack.inspect(&repo.git));
+    try repo.exec(&.{ "switch", "-q", "main" });
+    try testing.expectError(error.NotInitialized, stack.inspect(&repo.git));
+}

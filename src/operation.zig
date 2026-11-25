@@ -1,7 +1,6 @@
 //! Completed operations are history, never resumable execution state.
 const std = @import("std");
 const Git = @import("git.zig").Git;
-const layout = @import("layout.zig");
 pub const Move = struct { name: []const u8, before: []const u8, after: ?[]const u8 };
 pub const Record = struct {
     version: u8 = 1,
@@ -57,8 +56,9 @@ pub fn create(git: *const Git, record: Record, checkpoint: ?[]const u8) ![]u8 {
     });
     return git.commitTreeWithOptions(try git.writeTree(entries.items), parents.items, label(record), .{ .identity = .{ .name = "stakrr", .email = "stakrr@localhost" } });
 }
-pub fn update(git: *const Git, old: ?[]const u8, new: []const u8) !Git.RefUpdate {
-    return if (old) |oid| git.updateRef(layout.oplog_ref, oid, new) else git.createRef(layout.oplog_ref, new);
+/// Advance a stack's operation log, `oplog` being its full ref name.
+pub fn update(git: *const Git, oplog: []const u8, old: ?[]const u8, new: []const u8) !Git.RefUpdate {
+    return if (old) |oid| git.updateRef(oplog, oid, new) else git.createRef(oplog, new);
 }
 pub fn read(git: *const Git, oid: []const u8) !?Record {
     const path = try std.fmt.allocPrint(git.allocator, "{s}:operation.json", .{oid});

@@ -140,12 +140,12 @@ test "cli: help aligns the command list" {
     try testing.expect(std.mem.indexOf(
         u8,
         help.stdout,
-        "\n  cut <name> [--at <rev>]       create the next layer\n",
+        "\n  cut <name> [--at <rev>]              create the next layer\n",
     ) != null);
     try testing.expect(std.mem.indexOf(
         u8,
         help.stdout,
-        "\n  status                        display layers and unstacked commits\n",
+        "\n  status                               display layers and unstacked commits\n",
     ) != null);
 }
 
@@ -275,7 +275,7 @@ test "cli: conflict status shows detached replay and a resolution hint" {
     const aborted = try stakrr(&repo, &.{"abort"});
     defer aborted.deinit();
     try testing.expectEqualStrings(
-        "restack aborted; returned to stakrr/p1\nretained edits: stakrr log (refs/stakrr/oplog)\n",
+        "restack aborted; returned to stakrr/p1\nretained edits: stakrr log (refs/stakrr/oplogs/work)\n",
         aborted.stdout,
     );
 }
