@@ -10,9 +10,12 @@ const layout = @import("layout.zig");
 const registry = @import("registry.zig");
 
 /// `stack` refuses a pending restack of its stack; `edit` may resume one;
-/// `init` targets the stack named by the current branch; `refs` is
-/// repository-level and owns no stack.
-pub const Kind = enum { stack, edit, init, refs };
+/// `init` targets the stack named by the current branch; `claim` is a stack
+/// mutation that changes which branches other stacks may rely on; `refs` is
+/// repository-level and owns no stack. `init` and `claim` hold the repository
+/// lock exclusively, so ownership checks against other stacks stay true
+/// until they publish.
+pub const Kind = enum { stack, edit, init, claim, refs };
 
 pub const Mutation = struct {
     git: Git,
@@ -105,7 +108,10 @@ pub fn begin(original: *const Git, kind: Kind) !Mutation {
         else => try registry.resolve(&git),
     };
     errdefer refs.deinit(git.allocator);
-    const lock = try sharedRepoLock(&git);
+    const lock = switch (kind) {
+        .init, .claim => try exclusiveRepoLock(&git),
+        else => try sharedRepoLock(&git),
+    };
     errdefer lock.close(git.io);
     if (try registry.hasLegacyState(&git)) return error.LegacyStateFound;
     const lock_name = try coordination.stackLockName(git.allocator, refs.name);
@@ -130,22 +136,30 @@ fn beginRepo(git: *const Git) !Mutation {
     return mutation;
 }
 
+/// The repository lock, held exclusively, with any repository-level intent
+/// recovered.
+fn exclusiveRepoLock(git: *const Git) !std.Io.File {
+    const repo_mutation = try beginRepo(git);
+    return repo_mutation.lock;
+}
+
 /// Take the repository lock shared. A pending repository-level intent is
 /// recovered first under the exclusive lock, so no stack writes over it.
 fn sharedRepoLock(git: *const Git) !std.Io.File {
     const intent = try types.RefName.init(layout.transaction_ref);
-    var lock = try coordination.acquireLock(git, coordination.repo_lock, .shared, "");
-    if (try git.readDirectRef(intent) == null) return lock;
-    lock.close(git.io);
-    {
-        var repo_mutation = try beginRepo(git);
-        repo_mutation.deinit();
+    // Another repository-level writer may start between recovery and the
+    // shared lock; let it finish a bounded number of times.
+    for (0..3) |_| {
+        const lock = try coordination.acquireLock(git, coordination.repo_lock, .shared, "");
+        const pending = git.readDirectRef(intent) catch |err| {
+            lock.close(git.io);
+            return err;
+        };
+        if (pending == null) return lock;
+        lock.close(git.io);
+        (try exclusiveRepoLock(git)).close(git.io);
     }
-    lock = try coordination.acquireLock(git, coordination.repo_lock, .shared, "");
-    errdefer lock.close(git.io);
-    // Another repository-level writer started in between; let it finish.
-    if (try git.readDirectRef(intent) != null) return error.RefTransactionPending;
-    return lock;
+    return error.RefTransactionPending;
 }
 
 /// Shared by initial publication and recovery. Workflows never supply a second

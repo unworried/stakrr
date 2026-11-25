@@ -439,7 +439,8 @@ pub fn reset(original: *const Git, options: ResetOptions) !ResetResult {
     var arena: std.heap.ArenaAllocator = .init(original.allocator);
     defer arena.deinit();
     const scoped = original.withAllocator(arena.allocator());
-    var mutation = try mutation_mod.begin(&scoped, .stack);
+    // Deleting layers can remove another stack's base, so it excludes inits.
+    var mutation = try mutation_mod.begin(&scoped, if (options.delete_layers) .claim else .stack);
     defer mutation.deinit();
     const git = mutation.repo();
     const refs = mutation.stackRefs();

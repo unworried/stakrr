@@ -454,3 +454,26 @@ test "stacks reports symbolic session and intent refs instead of failing" {
         if (broken) try testing.expectEqualStrings("invalid", summary.session.?) else try testing.expect(summary.session == null);
     }
 }
+
+test "init and layer deletion wait for every other stack mutation" {
+    var repo = try Repo.init();
+    defer repo.deinit();
+    try fixture.setup(&repo);
+    const other = try worktree(&repo, "other", "other");
+    defer other.cwd.?.close(testing.io);
+    try commit(&other, "other work");
+    try repo.exec(&.{ "config", "stakrr.lockTimeout", "0" });
+    const common = try repo.git.output(&.{ "rev-parse", "--path-format=absolute", "--git-common-dir" });
+    defer testing.allocator.free(common);
+    const path = try std.fs.path.join(testing.allocator, &.{ common, "stakrr.lock" });
+    defer testing.allocator.free(path);
+    {
+        // a stack mutation in progress elsewhere holds the repository lock shared
+        const guard = try std.Io.Dir.cwd().createFile(testing.io, path, .{ .truncate = false, .lock = .shared });
+        defer guard.close(testing.io);
+        try testing.expectError(error.MutationInProgress, stack.initStack(&other, "main"));
+        try testing.expectError(error.MutationInProgress, stack.reset(&repo.git, .{ .delete_layers = true }));
+        try testing.expect(try stack.navigate(&repo.git, .down));
+    }
+    try stack.initStack(&other, "main");
+}
