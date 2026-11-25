@@ -106,9 +106,12 @@ pub fn resolve(git: *const Git) !layout.StackRefs {
     defer if (idx) |*value| value.deinit();
     if (branch) |ref| {
         const short = ref[layout.branch_prefix.len..];
-        if (try hasStackRef(git, layout.stacks_prefix, short) or try hasStackRef(git, layout.oplogs_prefix, short) or
-            try hasStackRef(git, layout.transactions_prefix, short))
-            return layout.StackRefs.init(a, short);
+        {
+            var refs = try layout.StackRefs.init(a, short);
+            errdefer refs.deinit(a);
+            if (try hasStackRefs(git, &refs)) return refs;
+            refs.deinit(a);
+        }
         idx = try index(git);
         if (idx.?.owner(ref)) |entry| return layout.StackRefs.init(a, entry.name);
         // An interrupted publication may already have removed the manifest.
@@ -145,14 +148,17 @@ fn exists(git: *const Git, name: []const u8) !bool {
     return try git.readDirectRef(try types.RefName.init(name)) != null;
 }
 
+/// Whether a stack has a manifest, retained history or a pending publication.
 /// A symbolic ref counts as present, so commands reach it and report it.
-fn hasStackRef(git: *const Git, comptime prefix: []const u8, name: []const u8) !bool {
-    const ref = try std.fmt.allocPrint(git.allocator, prefix ++ "{s}", .{name});
-    defer git.allocator.free(ref);
-    return exists(git, ref) catch |err| switch (err) {
-        error.SymbolicRef => true,
-        else => err,
-    };
+fn hasStackRefs(git: *const Git, refs: *const layout.StackRefs) !bool {
+    var states: [3]Git.RefState = undefined;
+    try git.readRefStates(&.{
+        try types.RefName.init(refs.manifest),
+        try types.RefName.init(refs.oplog),
+        try types.RefName.init(refs.transaction),
+    }, &states);
+    for (states) |state| if (state != .absent) return true;
+    return false;
 }
 
 /// The stack whose pending publication intent writes `branch`. Verify-only

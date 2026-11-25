@@ -155,13 +155,18 @@ pub fn observeStack(parent: *const Git, refs: *const layout.StackRefs) !StackObs
     // Nested arena allocations are owned by the outer arena as well.
     result.state = state;
     result.manifest_oid = loaded.oid;
-    result.base_oid = try observedBranch(&git, state.base_branch.name.bytes, &issues);
-    result.work_oid = try observedBranch(&git, state.work_branch.name.bytes, &issues);
+    // base, work, then each layer, read together
+    const names = try a.alloc(RefName, state.layers.len + 2);
+    names[0] = state.base_branch.name;
+    names[1] = state.work_branch.name;
+    for (state.layers, names[2..]) |layer, *name| name.* = layer.branch.name;
+    const tips = try observedBranches(&git, names, &issues);
+    result.base_oid = tips[0];
+    result.work_oid = tips[1];
     if (result.base_oid) |oid| result.base_moved = !std.mem.eql(u8, oid, state.anchor_oid.hex());
     const layers = try a.alloc(StackObservation.ObservedLayer, state.layers.len);
-    for (state.layers, layers) |*layer, *out| {
-        out.* = .{ .branch = layer.branch.name.bytes, .recorded_boundary_oid = layer.recorded_boundary_oid.hex() };
-        out.branch_oid = try observedBranch(&git, out.branch, &issues);
+    for (state.layers, layers, tips[2..]) |*layer, *out, tip| {
+        out.* = .{ .branch = layer.branch.name.bytes, .recorded_boundary_oid = layer.recorded_boundary_oid.hex(), .branch_oid = tip };
         if (out.branch_oid) |oid| out.stale = !std.mem.eql(u8, oid, out.recorded_boundary_oid);
     }
     result.layers = layers;
@@ -206,19 +211,25 @@ fn loadObserved(git: *const Git, refs: *const layout.StackRefs, result: *StackOb
     try store.requireOwner(refs, state.value);
     return .{ .oid = oid, .state = state };
 }
-fn observedBranch(git: *const Git, name: []const u8, issues: *std.ArrayList(Issue)) !?[]const u8 {
-    const oid = git.branchCommitAlloc(try BranchRef.init(name)) catch |err| switch (err) {
-        error.SymbolicRef => {
-            try issues.append(git.allocator, .{ .kind = .symbolic_ref, .ref_name = name });
-            return null;
-        },
-        error.GitFailed => {
-            try issues.append(git.allocator, .{ .kind = .missing_branch, .ref_name = name });
-            return null;
-        },
-        else => return err,
-    };
-    return oid;
+/// Each branch's commit, or null with an issue when it is missing, symbolic
+/// or not a commit. Values belong to the observation arena.
+fn observedBranches(git: *const Git, names: []const RefName, issues: *std.ArrayList(Issue)) ![]?[]const u8 {
+    const a = git.allocator;
+    const states = try a.alloc(Git.RefState, names.len);
+    try git.readRefStates(names, states);
+    const direct = try a.alloc(?git_mod.Oid, names.len);
+    for (states, direct) |state, *oid| oid.* = if (state == .direct) state.direct else null;
+    const commits = try a.alloc(?git_mod.Oid, names.len);
+    try git.peelCommits(direct, commits);
+    const tips = try a.alloc(?[]const u8, names.len);
+    for (names, states, commits, tips) |name, state, commit, *tip| {
+        tip.* = if (commit) |oid| try oid.dupeHex(a) else null;
+        if (tip.* == null) try issues.append(a, .{
+            .kind = if (state == .symbolic) .symbolic_ref else .missing_branch,
+            .ref_name = name.bytes,
+        });
+    }
+    return tips;
 }
 
 /// Strict view of the stack selected for this invocation.
@@ -408,11 +419,18 @@ fn validCutName(name: []const u8) bool {
 /// The prefix is not reserved, so a new layer must not collide with any
 /// existing branch, including Git's file/directory rule for ref paths.
 fn requireBranchFree(git: *const Git, ref: []const u8) !void {
-    if (try refPresent(git, ref)) return error.BranchExists;
+    // the branch itself and every parent path, read together
+    var names: std.ArrayList(RefName) = .empty;
+    defer names.deinit(git.allocator);
+    try names.append(git.allocator, try RefName.init(ref));
     var start = layout.branch_prefix.len;
     while (std.mem.indexOfScalarPos(u8, ref, start, '/')) |slash| : (start = slash + 1) {
-        if (try refPresent(git, ref[0..slash])) return error.BranchExists;
+        try names.append(git.allocator, try RefName.init(ref[0..slash]));
     }
+    const states = try git.allocator.alloc(Git.RefState, names.items.len);
+    defer git.allocator.free(states);
+    try git.readRefStates(names.items, states);
+    for (states) |state| if (state != .absent) return error.BranchExists;
     const children = try std.fmt.allocPrint(git.allocator, "{s}/", .{ref});
     defer git.allocator.free(children);
     var listed = git.listDirectRefs(children) catch |err| switch (err) {
@@ -421,14 +439,6 @@ fn requireBranchFree(git: *const Git, ref: []const u8) !void {
     };
     defer listed.deinit(git.allocator);
     if (listed.refs.len != 0) return error.BranchExists;
-}
-
-fn refPresent(git: *const Git, ref: []const u8) !bool {
-    const value = git.readDirectRef(try RefName.init(ref)) catch |err| switch (err) {
-        error.SymbolicRef => return true,
-        else => return err,
-    };
-    return value != null;
 }
 
 pub const ResetResult = struct { deleted_layers: usize, kept_layers: usize };

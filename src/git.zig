@@ -282,22 +282,32 @@ pub const Git = struct {
 
     /// Read a direct ref OID, distinguishing absence from a Git failure.
     pub fn readDirectRef(self: *const Git, ref_name: RefName) !?Oid {
-        var out: [1]?Oid = undefined;
-        try self.readDirectRefs(&.{ref_name}, &out);
-        return out[0];
+        var out: [1]RefState = undefined;
+        try self.readRefStates(&.{ref_name}, &out);
+        return switch (out[0]) {
+            .absent => null,
+            .direct => |oid| oid,
+            .symbolic => {
+                // name the target in diagnostics
+                try self.requireDirectRef(ref_name);
+                return error.SymbolicRef;
+            },
+        };
     }
 
-    /// Read direct ref OIDs, usually in one Git process: `out[i]` is null
-    /// when `names[i]` is absent. A symbolic ref fails as in `readDirectRef`.
-    pub fn readDirectRefs(self: *const Git, names: []const RefName, out: []?Oid) !void {
+    pub const RefState = union(enum) { absent, direct: Oid, symbolic };
+
+    /// Read several refs, usually in one Git process. Unlike `readDirectRef`,
+    /// a symbolic ref is reported rather than failing the read.
+    pub fn readRefStates(self: *const Git, names: []const RefName, out: []RefState) !void {
         std.debug.assert(names.len == out.len);
-        @memset(out, null);
+        @memset(out, .absent);
         if (names.len == 0) return;
         const batched = for (names) |name| {
             if (!sharedRef(name.bytes)) break false;
         } else try self.filesRefs();
         if (!batched) {
-            for (names, out) |name, *oid| oid.* = try self.readDirectRefOne(name);
+            for (names, out) |name, *state| state.* = try self.readRefState(name);
             return;
         }
         const format = try self.objectFormat();
@@ -319,20 +329,27 @@ pub const Git = struct {
             const hex = fields.next() orelse return error.InvalidGitOutput;
             const target = fields.next() orelse return error.InvalidGitOutput;
             if (fields.next() != null) return error.InvalidGitOutput;
-            for (names, out, listed) |wanted, *oid, *seen| {
+            for (names, out, listed) |wanted, *state, *seen| {
                 if (!std.mem.eql(u8, wanted.bytes, name)) continue;
-                if (target.len != 0) return self.symbolic(wanted, target);
-                oid.* = Oid.init(format, hex) catch return error.InvalidGitOutput;
+                state.* = if (target.len != 0) .symbolic else .{ .direct = Oid.init(format, hex) catch return error.InvalidGitOutput };
                 seen.* = true;
             }
         }
         // for-each-ref omits dangling symbolic refs and malformed loose refs.
         // A name it left out is absent unless a loose file exists, which the
         // single-ref path then interprets.
-        for (names, out, listed) |name, *oid, seen| {
+        for (names, out, listed) |name, *state, seen| {
             if (seen or !try self.looseRefExists(name)) continue;
-            oid.* = try self.readDirectRefOne(name);
+            state.* = try self.readRefState(name);
         }
+    }
+
+    fn readRefState(self: *const Git, ref_name: RefName) !RefState {
+        const oid = self.readDirectRefOne(ref_name) catch |err| switch (err) {
+            error.SymbolicRef => return .symbolic,
+            else => return err,
+        };
+        return if (oid) |value| .{ .direct = value } else .absent;
     }
 
     fn readDirectRefOne(self: *const Git, ref_name: RefName) !?Oid {
@@ -522,6 +539,29 @@ pub const Git = struct {
     pub fn branchCommitAlloc(self: *const Git, branch: BranchRef) ![]u8 {
         const value = try self.branchCommit(branch);
         return try value.dupeHex(self.allocator);
+    }
+
+    /// The commit each OID peels to, in one Git process; null when it is
+    /// missing or not a commit-ish.
+    pub fn peelCommits(self: *const Git, oids: []const ?Oid, out: []?Oid) !void {
+        std.debug.assert(oids.len == out.len);
+        @memset(out, null);
+        var request: std.ArrayList(u8) = .empty;
+        defer request.deinit(self.allocator);
+        for (oids) |maybe| if (maybe) |oid| try request.print(self.allocator, "{s}^{{commit}}\n", .{oid.hex()});
+        if (request.items.len == 0) return;
+        const raw = try self.inputOutputRaw(&.{ "cat-file", "--batch-check=%(objectname)" }, request.items);
+        defer self.allocator.free(raw);
+        var lines = std.mem.splitScalar(u8, raw, '\n');
+        const format = try self.objectFormat();
+        for (oids, out) |maybe, *commit| {
+            if (maybe == null) continue;
+            const line = lines.next() orelse return error.InvalidGitOutput;
+            // `<spec> missing` and `<spec> ambiguous` carry a space
+            if (std.mem.indexOfScalar(u8, line, ' ') != null) continue;
+            commit.* = Oid.init(format, line) catch return error.InvalidGitOutput;
+        }
+        if (!std.mem.eql(u8, lines.rest(), "")) return error.InvalidGitOutput;
     }
 
     /// check whether a is an ancestor of b
