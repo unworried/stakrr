@@ -331,6 +331,7 @@ fn userError(err: anyerror) ?[]const u8 {
         error.InvalidLayerPrefix => "invalid layer prefix (check --prefix or stakrr.prefix)",
         error.NothingToMigrate => "nothing to migrate",
         error.MigrationTargetExists => "the stack already has state; inspect refs/stakrr/stacks before migrating",
+        error.MigrationStackMismatch => "--stack names a different work branch than the v0.2 state; omit it",
         error.MigrationNeedsStack => "cannot tell which work branch the v0.2 state belongs to; pass --stack <work-branch>",
         error.EditInProgress => "a restack is pending " ++
             "(finish with 'stakrr continue' or 'stakrr abort')",

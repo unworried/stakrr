@@ -188,3 +188,31 @@ test "a migrate killed mid-publication is recovered before the next command" {
         try fixture.valid(&repo);
     }
 }
+
+test "migrate trusts the v0.2 manifest over a disagreeing --stack" {
+    var repo = try Repo.init();
+    defer repo.deinit();
+    try fixture.setup(&repo);
+    try toLegacy(&repo, true);
+    var git = repo.git;
+    git.stack = "elsewhere";
+    try testing.expectError(error.MigrationStackMismatch, stakrr.migrate.migrate(&git));
+    try testing.expect(try repo.hasRef(layout.legacy.state_ref));
+    git.stack = "work";
+    var result = try stakrr.migrate.migrate(&git);
+    defer result.deinit();
+    try testing.expectEqualStrings("work", result.stack.?);
+}
+
+test "migrate refuses a work branch that conflicts with another stack" {
+    var repo = try Repo.init();
+    defer repo.deinit();
+    try fixture.setup(&repo);
+    try toLegacy(&repo, true);
+    // a stale manifest for `work/x` claims its name, which D/F-conflicts with `work`
+    const manifest = (try repo.readRef(layout.legacy.state_ref)).?;
+    defer testing.allocator.free(manifest);
+    try repo.exec(&.{ "update-ref", "refs/stakrr/stacks/work/x", manifest });
+    try testing.expectError(error.StackNameConflict, stakrr.migrate.migrate(&repo.git));
+    try repo.expectRef(layout.legacy.state_ref, manifest);
+}

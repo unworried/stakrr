@@ -9,8 +9,9 @@ const store = @import("state_store.zig");
 const checkpoint = @import("edit_session.zig");
 const operations = @import("operation.zig");
 const mutation_mod = @import("mutation.zig");
+const registry = @import("registry.zig");
 
-pub const Error = error{ NothingToMigrate, MigrationTargetExists, MigrationNeedsStack };
+pub const Error = error{ NothingToMigrate, MigrationTargetExists, MigrationNeedsStack, MigrationStackMismatch };
 
 pub const Result = struct {
     /// the stack now holding the v0.2 state; null when there was none
@@ -25,8 +26,8 @@ pub const Result = struct {
     }
 };
 
-/// `git.stack` names the stack when the v0.2 state cannot: a corrupt manifest,
-/// or an operation log alone.
+/// The v0.2 state names its own stack. `git.stack` fills in only when it
+/// cannot (a corrupt manifest, an unreadable log), and must agree otherwise.
 pub fn migrate(original: *const Git) !Result {
     var arena: std.heap.ArenaAllocator = .init(original.allocator);
     errdefer arena.deinit();
@@ -44,6 +45,13 @@ pub fn migrate(original: *const Git) !Result {
     }
     const name = try stackName(git, state, session, oplog);
     const refs = layout.StackRefs.init(git.allocator, name) catch return error.MigrationNeedsStack;
+    {
+        // Another stack may already own or path-conflict with this work branch.
+        var stacks = try registry.index(git);
+        defer stacks.deinit();
+        if (stacks.owner(refs.work)) |entry| if (!std.mem.eql(u8, entry.name, refs.name)) return error.BranchInOtherStack;
+        if (stacks.conflicting(refs.work, refs.name)) |_| return error.StackNameConflict;
+    }
     var updates: std.ArrayList(Git.RefUpdate) = .empty;
     for ([_]struct { from: []const u8, to: []const u8, oid: ?[]const u8 }{
         .{ .from = layout.legacy.state_ref, .to = refs.manifest, .oid = state },
@@ -62,9 +70,18 @@ fn read(git: *const Git, name: []const u8) !?[]const u8 {
     return git.readDirectRefAlloc(try types.RefName.init(name));
 }
 
-/// The work branch the v0.2 state describes, newest evidence first.
+/// The work branch the v0.2 state describes, newest evidence first; an
+/// explicit `--stack` is used only when that evidence is unreadable.
 fn stackName(git: *const Git, state: ?[]const u8, session: ?[]const u8, oplog: ?[]const u8) ![]const u8 {
-    if (git.stack) |name| return name;
+    const described = describedName(git, state, session, oplog) catch |err| switch (err) {
+        error.MigrationNeedsStack => return git.stack orelse err,
+        else => return err,
+    };
+    if (git.stack) |name| if (!std.mem.eql(u8, name, described)) return error.MigrationStackMismatch;
+    return described;
+}
+
+fn describedName(git: *const Git, state: ?[]const u8, session: ?[]const u8, oplog: ?[]const u8) ![]const u8 {
     if (state) |oid| {
         const owned = store.loadAt(git, oid) catch return error.MigrationNeedsStack;
         return owned.value.work_branch.short();
