@@ -89,6 +89,27 @@ fn lockTimeout(git: *const Git) !i64 {
     return std.fmt.parseInt(u32, raw, 10) catch error.InvalidGitConfig;
 }
 
+/// One `git worktree list` entry. Strings borrow the caller's allocation.
+pub const Checkout = struct { path: []const u8, branch: ?[]const u8 = null, bare: bool = false };
+
+/// Every worktree of the repository, main first, parsed from porcelain -z output.
+/// Allocated with the caller's allocator; intended for command arenas.
+pub fn listCheckouts(git: *const Git) ![]Checkout {
+    const raw = try git.outputRaw(&.{ "worktree", "list", "--porcelain", "-z" });
+    var checkouts: std.ArrayList(Checkout) = .empty;
+    var fields = std.mem.splitScalar(u8, raw, 0);
+    while (fields.next()) |field| {
+        if (std.mem.startsWith(u8, field, "worktree ")) {
+            try checkouts.append(git.allocator, .{ .path = field[9..] });
+        } else if (checkouts.items.len != 0) {
+            const last = &checkouts.items[checkouts.items.len - 1];
+            if (std.mem.startsWith(u8, field, "branch ")) last.branch = field[7..];
+            if (std.mem.eql(u8, field, "bare")) last.bare = true;
+        }
+    }
+    return checkouts.toOwnedSlice(git.allocator);
+}
+
 /// A clean working tree with no Git operation in progress.
 pub fn requireQuiescent(git: *const Git) !void {
     try requireClean(git);

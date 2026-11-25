@@ -228,6 +228,81 @@ pub fn hasLegacyState(git: *const Git) !bool {
     return false;
 }
 
+/// One stack as `stakrr stacks` reports it. Values belong to the overview arena.
+pub const Summary = struct {
+    name: []const u8,
+    base: ?[]const u8,
+    layer_prefix: ?[]const u8,
+    layers: []const []const u8,
+    /// worktrees with the work branch or a layer checked out
+    worktrees: []const []const u8,
+    /// edit session phase, when a restack is pending
+    session: ?[]const u8,
+    /// publication intent awaiting `stakrr continue`
+    pending: bool,
+    valid: bool,
+};
+
+pub const Overview = struct {
+    stacks: []const Summary,
+    legacy: bool,
+    _arena: std.heap.ArenaAllocator,
+
+    pub fn deinit(self: *Overview) void {
+        self._arena.deinit();
+        self.* = undefined;
+    }
+};
+
+/// Every stack without walking history: manifests, checkouts and pending work.
+pub fn overview(parent: *const Git) !Overview {
+    var idx = try index(parent);
+    errdefer idx.deinit();
+    const git = parent.withAllocator(idx._arena.allocator());
+    const a = git.allocator;
+    const checkouts = try @import("coordination.zig").listCheckouts(&git);
+    const summaries = try a.alloc(Summary, idx.entries.len);
+    for (idx.entries, summaries) |*entry, *out| {
+        const refs = try layout.StackRefs.init(a, entry.name);
+        var layers: std.ArrayList([]const u8) = .empty;
+        var worktrees: std.ArrayList([]const u8) = .empty;
+        for (checkouts) |checkout| {
+            const checked = checkout.branch orelse continue;
+            if (eql(checked, refs.work) or isLayer(entry, checked)) try worktrees.append(a, checkout.path);
+        }
+        if (entry.state) |state| for (state.layers) |layer| try layers.append(a, layer.branch.name.bytes);
+        out.* = .{
+            .name = entry.name,
+            .base = if (entry.state) |state| state.base_branch.name.bytes else null,
+            .layer_prefix = if (entry.state) |state| state.layer_prefix else null,
+            .layers = layers.items,
+            .worktrees = worktrees.items,
+            .session = try sessionPhase(&git, refs.session),
+            .pending = try exists(&git, refs.transaction),
+            .valid = entry.state != null,
+        };
+    }
+    return .{ .stacks = summaries, .legacy = try hasLegacyState(&git), ._arena = idx._arena };
+}
+
+fn isLayer(entry: *const Entry, branch: []const u8) bool {
+    const state = entry.state orelse return false;
+    for (state.layers) |layer| if (eql(layer.branch.name.bytes, branch)) return true;
+    return false;
+}
+
+fn sessionPhase(git: *const Git, session_ref: []const u8) !?[]const u8 {
+    const oid = (try git.readDirectRefAlloc(try types.RefName.init(session_ref))) orelse return null;
+    const path = try std.fmt.allocPrint(git.allocator, "{s}:session.json", .{oid});
+    const raw = git.outputRaw(&.{ "cat-file", "blob", path }) catch |err| switch (err) {
+        error.GitFailed => return "invalid",
+        else => return err,
+    };
+    const Probe = struct { phase: []const u8 };
+    const parsed = std.json.parseFromSlice(Probe, git.allocator, raw, .{ .ignore_unknown_fields = true }) catch return "invalid";
+    return parsed.value.phase;
+}
+
 fn eql(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
 }

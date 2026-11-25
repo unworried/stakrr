@@ -4,6 +4,7 @@ const build_options = @import("build_options");
 const stakrr = @import("stakrr");
 const stack = stakrr.stack;
 const edit = stakrr.edit;
+const registry = stakrr.registry;
 const term = @import("term.zig");
 const Terminal = term.Terminal;
 
@@ -15,7 +16,8 @@ pub fn plural(n: usize, one: []const u8, many: []const u8) []const u8 {
 
 const help_commands = [_]struct { name: []const u8, args: []const u8, about: []const u8 }{
     .{ .name = "init", .args = "--base <branch> [--prefix <p>]", .about = "adopt current branch as a stack's rolling work" },
-    .{ .name = "status", .args = "", .about = "display layers and unstacked commits" },
+    .{ .name = "status", .args = "[--json]", .about = "display layers and unstacked commits" },
+    .{ .name = "stacks", .args = "[--json]", .about = "list every stack in the repository" },
     .{ .name = "log", .args = "", .about = "show edit history and rescue commits" },
     .{ .name = "cut", .args = "<name> [--at <rev>]", .about = "create the next layer" },
     .{ .name = "fix", .args = "[<cut>] -m <msg>|--amend", .about = "fold staged changes into a cut, replaying descendants" },
@@ -228,4 +230,120 @@ pub fn printStatus(out: Terminal, view: stack.StackObservation, current: ?[]cons
         .invalid_manifest => "invalid manifest; inspect before resetting",
         .unsupported_manifest => "unsupported manifest version",
     } });
+}
+
+/// Every stack, marking the one this invocation resolves to.
+pub fn printStacks(out: Terminal, overview: registry.Overview, current: ?[]const u8) !void {
+    const w = out.writer;
+    if (overview.legacy) try term.styled(out, .warn, "v0.2 single-stack state found; run 'stakrr migrate'\n", .{});
+    if (overview.stacks.len == 0) return w.writeAll("no stacks (run 'stakrr init --base <branch>' on a work branch)\n");
+    var width: usize = 0;
+    for (overview.stacks) |summary| width = @max(width, summary.name.len + 3);
+    for (overview.stacks) |summary| {
+        const selected = if (current) |name| std.mem.eql(u8, name, summary.name) else false;
+        try w.writeAll("  ");
+        try term.styled(out, if (selected) .accent else .dim, "{s}", .{if (selected) "▸" else " "});
+        try w.print(" {s}", .{summary.name});
+        try w.splatByteAll(' ', width - summary.name.len);
+        if (!summary.valid) {
+            try term.styled(out, .warn, "invalid manifest", .{});
+        } else {
+            try term.styled(out, .dim, "on {s} · {d} {s}", .{ shortRef(summary.base.?), summary.layers.len, plural(summary.layers.len, "layer", "layers") });
+        }
+        if (summary.session) |phase| try term.styled(out, .warn, " · restack {s}", .{phase});
+        if (summary.pending) try term.styled(out, .warn, " · publication pending", .{});
+        for (summary.worktrees) |path| try term.styled(out, .dim, " · {s}", .{path});
+        try w.writeByte('\n');
+    }
+}
+
+pub fn printStacksJson(out: Terminal, overview: registry.Overview) !void {
+    const Json = struct { version: u8 = 1, legacy_state: bool, stacks: []const registry.Summary };
+    try out.writer.print("{f}\n", .{std.json.fmt(Json{ .legacy_state = overview.legacy, .stacks = overview.stacks }, .{})});
+}
+
+const JsonLayer = struct {
+    name: ?[]const u8,
+    branch: []const u8,
+    boundary: []const u8,
+    tip: ?[]const u8,
+    commits: ?usize,
+    stale: ?bool,
+};
+const JsonSession = struct {
+    phase: []const u8,
+    active: []const u8,
+    destination: []const u8,
+    workspace: []const u8,
+    done: ?usize,
+    total: ?usize,
+    stopped: ?[]const u8,
+};
+const JsonIssue = struct { kind: []const u8, ref: []const u8 };
+const JsonStatus = struct {
+    version: u8 = 1,
+    stack: []const u8,
+    base: ?[]const u8,
+    work: ?[]const u8,
+    layer_prefix: ?[]const u8,
+    anchor: ?[]const u8,
+    base_oid: ?[]const u8,
+    work_oid: ?[]const u8,
+    base_moved: ?bool,
+    unstacked_commits: ?usize,
+    current: ?[]const u8,
+    layers: []const JsonLayer,
+    session: ?JsonSession,
+    issues: []const JsonIssue,
+};
+
+/// Versioned machine-readable status. Unavailable values are null, never zero.
+pub fn printStatusJson(
+    out: Terminal,
+    allocator: std.mem.Allocator,
+    name: []const u8,
+    view: ?stack.StackObservation,
+    session: ?edit.Status,
+    current: ?[]const u8,
+) !void {
+    const state: ?stack.StackState = if (view) |v| v.state else null;
+    const observed: []const stack.StackObservation.ObservedLayer = if (view) |v| v.layers else &.{};
+    const layers = try allocator.alloc(JsonLayer, observed.len);
+    defer allocator.free(layers);
+    for (observed, layers) |layer, *out_layer| out_layer.* = .{
+        .name = if (state) |value| value.layerName(layer.branch) else null,
+        .branch = layer.branch,
+        .boundary = layer.recorded_boundary_oid,
+        .tip = layer.branch_oid,
+        .commits = layer.commits,
+        .stale = layer.stale,
+    };
+    const raw_issues: []const stack.Issue = if (view) |v| v.issues else &.{};
+    const issues = try allocator.alloc(JsonIssue, raw_issues.len);
+    defer allocator.free(issues);
+    for (raw_issues, issues) |issue, *out_issue| out_issue.* = .{ .kind = @tagName(issue.kind), .ref = issue.ref_name };
+    const pending: ?JsonSession = if (session) |s| .{
+        .phase = @tagName(s.phase),
+        .active = s.branches[s.active],
+        .destination = s.destination,
+        .workspace = s.workspace,
+        .done = if (s.progress) |p| p.done else null,
+        .total = if (s.progress) |p| p.total else null,
+        .stopped = if (s.stopped) |stop| stop.oid else null,
+    } else null;
+    try out.writer.print("{f}\n", .{std.json.fmt(JsonStatus{
+        .stack = name,
+        .base = if (state) |value| value.base_branch.name.bytes else null,
+        .work = if (state) |value| value.work_branch.name.bytes else null,
+        .layer_prefix = if (state) |value| value.layer_prefix else null,
+        .anchor = if (state) |*value| value.anchor_oid.hex() else null,
+        .base_oid = if (view) |v| v.base_oid else null,
+        .work_oid = if (view) |v| v.work_oid else null,
+        .base_moved = if (view) |v| v.base_moved else null,
+        .unstacked_commits = if (view) |v| v.unstacked_commits else null,
+        .current = current,
+        .layers = layers,
+        .session = pending,
+        .issues = issues,
+    }, .{})});
 }

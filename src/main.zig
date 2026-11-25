@@ -79,6 +79,14 @@ fn runCommand(
             try term.styled(out, .accent, "{s}", .{options.base});
             try stdout.writeByte('\n');
         },
+        .stacks => |options| {
+            var overview = try registry.overview(git);
+            defer overview.deinit();
+            if (options.json) return render.printStacksJson(out, overview);
+            var current = registry.resolve(git) catch null;
+            defer if (current) |*refs| refs.deinit(git.allocator);
+            try render.printStacks(out, overview, if (current) |refs| refs.name else null);
+        },
         .migrate => {
             var result = try migrate.migrate(git);
             defer result.deinit();
@@ -93,7 +101,8 @@ fn runCommand(
                 try stdout.writeAll("after preserving anything you need: git update-ref -d <ref>\n");
             }
         },
-        .status => {
+        .status => |options| {
+            if (options.json) return statusJson(git, out);
             // both views validate the repository before HEAD is read
             if (edit.readStatus(git) catch |err| switch (err) {
                 error.RefTransactionPending => null,
@@ -193,6 +202,25 @@ fn runCommand(
             });
         },
     }
+}
+
+/// `status --json`: the observed stack and any pending restack, combined.
+fn statusJson(git: *const Git, out: Terminal) !void {
+    var refs = try registry.resolve(git);
+    defer refs.deinit(git.allocator);
+    var session = edit.readStatus(git) catch |err| switch (err) {
+        error.RefTransactionPending, error.InvalidEditSession => null,
+        else => return err,
+    };
+    defer if (session) |*status| status.deinit();
+    var view: ?stack.StackObservation = stack.observeStack(git, &refs) catch |err| switch (err) {
+        error.NotInitialized => if (session == null) return err else null,
+        else => return err,
+    };
+    defer if (view) |*observation| observation.deinit();
+    const current = try git.head();
+    defer if (current) |ref| git.allocator.free(ref);
+    try render.printStatusJson(out, git.allocator, refs.name, view, session, current);
 }
 
 /// After an ambiguous or missing stack, list the stacks `--stack` accepts.

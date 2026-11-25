@@ -63,12 +63,17 @@ test "worktrees keep independent stacks with the same cut names under different 
     try testing.expectEqualStrings("jack/", view.state.?.layer_prefix);
     try testing.expectEqual(@as(usize, 0), view.issues.len);
 
-    var stacks = try registry.index(&repo.git);
-    defer stacks.deinit();
-    try testing.expectEqual(@as(usize, 2), stacks.entries.len);
-    try testing.expectEqualStrings("other", stacks.entries[0].name);
-    try testing.expectEqualStrings("work", stacks.entries[1].name);
-    for (stacks.entries) |entry| try testing.expect(entry.state != null);
+    var overview = try registry.overview(&repo.git);
+    defer overview.deinit();
+    try testing.expectEqual(@as(usize, 2), overview.stacks.len);
+    try testing.expectEqualStrings("other", overview.stacks[0].name);
+    try testing.expectEqualStrings("work", overview.stacks[1].name);
+    for (overview.stacks) |summary| {
+        try testing.expect(summary.valid);
+        try testing.expectEqual(@as(usize, 1), summary.worktrees.len);
+        try testing.expect(summary.session == null);
+    }
+    try testing.expect(std.mem.endsWith(u8, overview.stacks[0].worktrees[0], "other"));
 }
 
 test "a pending restack blocks only its own stack, and other stacks' cuts are not drift" {
@@ -170,10 +175,10 @@ test "a corrupt manifest leaves other stacks usable" {
     try commit(&repo.git, "more work");
     try stack.cut(&repo.git, "more", null);
     try testing.expectError(error.InvalidManifest, stack.inspect(&other));
-    var stacks = try registry.index(&repo.git);
-    defer stacks.deinit();
-    try testing.expect(stacks.entries[0].state == null);
-    try testing.expect(stacks.entries[1].state != null);
+    var overview = try registry.overview(&repo.git);
+    defer overview.deinit();
+    try testing.expect(!overview.stacks[0].valid);
+    try testing.expect(overview.stacks[1].valid);
 }
 
 test "the stack resolves from layers, a lone base, workspaces, --stack and the fallback" {
@@ -330,6 +335,46 @@ test "a stack lock released within stakrr.lockTimeout lets the command wait and 
     defer release.cancel(testing.io) catch {};
     try testing.expect(try stack.navigate(&repo.git, .down));
     try release.await(testing.io);
+}
+
+test "cli: stacks and status print parseable json and --stack selects a stack" {
+    var repo = try Repo.init();
+    defer repo.deinit();
+    try fixture.setup(&repo);
+    const other = try secondStack(&repo, "jack/");
+    defer other.cwd.?.close(testing.io);
+
+    const listed = try cli.run(&repo, &.{ "stacks", "--json" });
+    defer listed.deinit();
+    try testing.expectEqual(@as(?u8, 0), listed.code);
+    var stacks = try std.json.parseFromSlice(std.json.Value, testing.allocator, listed.stdout, .{});
+    defer stacks.deinit();
+    try testing.expectEqual(@as(i64, 1), stacks.value.object.get("version").?.integer);
+    try testing.expectEqual(@as(usize, 2), stacks.value.object.get("stacks").?.array.items.len);
+
+    const text = try cli.run(&repo, &.{"stacks"});
+    defer text.deinit();
+    try testing.expectEqual(@as(?u8, 0), text.code);
+    try testing.expect(std.mem.indexOf(u8, text.stdout, "▸ work") != null);
+
+    const status = try cli.run(&repo, &.{ "--stack", "other", "status", "--json" });
+    defer status.deinit();
+    try testing.expectEqual(@as(?u8, 0), status.code);
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, status.stdout, .{});
+    defer parsed.deinit();
+    const object = parsed.value.object;
+    try testing.expectEqualStrings("other", object.get("stack").?.string);
+    try testing.expectEqualStrings("jack/", object.get("layer_prefix").?.string);
+    const layers = object.get("layers").?.array.items;
+    try testing.expectEqual(@as(usize, 1), layers.len);
+    try testing.expectEqualStrings("models", layers[0].object.get("name").?.string);
+    try testing.expectEqual(@as(i64, 1), layers[0].object.get("commits").?.integer);
+    try testing.expect(object.get("session").? == .null);
+
+    const cut = try cli.run(&repo, &.{ "cut", "--stack=other", "late" });
+    defer cut.deinit();
+    try testing.expectEqual(@as(?u8, 1), cut.code);
+    try testing.expect(std.mem.indexOf(u8, cut.stderr, "rolling work branch") != null);
 }
 
 test "cli: an ambiguous base lists the stacks to choose from" {
