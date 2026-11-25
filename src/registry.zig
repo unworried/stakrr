@@ -168,7 +168,8 @@ fn hasStackRef(git: *const Git, comptime prefix: []const u8, name: []const u8) !
     };
 }
 
-/// The stack whose pending publication intent writes `branch`.
+/// The stack whose pending publication intent writes `branch`. Verify-only
+/// entries (an init's base, a cut's other layers) claim nothing.
 fn pendingOwner(parent: *const Git, branch: []const u8) !?[]u8 {
     var arena: std.heap.ArenaAllocator = .init(parent.allocator);
     defer arena.deinit();
@@ -181,9 +182,9 @@ fn pendingOwner(parent: *const Git, branch: []const u8) !?[]u8 {
             error.GitFailed => continue,
             else => return err,
         };
-        const Probe = struct { changes: []const struct { name: []const u8 } };
+        const Probe = struct { changes: []const struct { name: []const u8, old: ?[]const u8 = null, new: ?[]const u8 = null } };
         const parsed = std.json.parseFromSlice(Probe, a, raw, .{ .ignore_unknown_fields = true }) catch continue;
-        for (parsed.value.changes) |change| if (eql(change.name, branch))
+        for (parsed.value.changes) |change| if (eql(change.name, branch) and !sameOid(change.old, change.new))
             return try parent.allocator.dupe(u8, ref.name.bytes[layout.transactions_prefix.len..]);
     }
     return null;
@@ -301,6 +302,11 @@ fn sessionPhase(git: *const Git, session_ref: []const u8) !?[]const u8 {
     const Probe = struct { phase: []const u8 };
     const parsed = std.json.parseFromSlice(Probe, git.allocator, raw, .{ .ignore_unknown_fields = true }) catch return "invalid";
     return parsed.value.phase;
+}
+
+fn sameOid(a: ?[]const u8, b: ?[]const u8) bool {
+    if (a == null or b == null) return a == null and b == null;
+    return eql(a.?, b.?);
 }
 
 fn eql(a: []const u8, b: []const u8) bool {

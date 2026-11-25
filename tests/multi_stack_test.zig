@@ -412,3 +412,27 @@ test "a detached HEAD in a repository without stacks resolves to no stack" {
     try repo.exec(&.{ "switch", "-q", "main" });
     try testing.expectError(error.NotInitialized, stack.inspect(&repo.git));
 }
+
+test "an interrupted init does not claim its base for resolution" {
+    var repo = try Repo.init();
+    defer repo.deinit();
+    try fixture.setup(&repo);
+    const other = try worktree(&repo, "other", "other");
+    defer other.cwd.?.close(testing.io);
+    try commit(&other, "other work");
+    try cli.installFaultShim(&repo);
+    try repo.env.put("STAKRR_TEST_PARTIAL_LABEL", "stakrr: init");
+    const stopped = try cli.runAt(&repo, &.{ "init", "--base", "main" }, other.cwd.?);
+    defer stopped.deinit();
+    try stopped.expectKilled();
+    _ = repo.env.swapRemove("STAKRR_TEST_PARTIAL_LABEL");
+    try testing.expect(try repo.hasRef("refs/stakrr/transactions/other"));
+
+    // `main` is only verified by that intent; it still resolves by base
+    const base = try worktree(&repo, "base", "unused");
+    defer base.cwd.?.close(testing.io);
+    try base.exec(&.{ "switch", "-q", "main" });
+    var refs = try registry.resolve(&base);
+    defer refs.deinit(testing.allocator);
+    try testing.expectEqualStrings("work", refs.name);
+}
