@@ -10,6 +10,7 @@ pub const Command = union(enum) {
     version,
     init: struct { base: []const u8, prefix: ?[]const u8 = null },
     status,
+    migrate,
     log,
     undo,
     cut: struct { name: []const u8, at: ?[]const u8 = null },
@@ -90,6 +91,11 @@ pub fn parseArgs(args: []const []const u8) ParseError!Command {
             } else return error.InvalidArguments;
         }
         return .{ .init = .{ .base = base orelse return error.InvalidArguments, .prefix = prefix } };
+    }
+
+    if (eql(command, "migrate")) {
+        if (rest.len != 0) return error.InvalidArguments;
+        return .migrate;
     }
 
     if (eql(command, "undo")) {
@@ -260,6 +266,13 @@ test "parse: --stack is global and keeps -m messages verbatim" {
         &.{ "stakrr", "--stack=", "status" },
         &.{ "stakrr", "--stack", "a", "--stack", "b", "status" },
     }) |args| try testing.expectError(error.InvalidArguments, parse(testing.allocator, args));
+}
+
+test "parseArgs: migrate" {
+    try testing.expectEqual(Command.migrate, try parseArgs(&.{ "stakrr", "migrate" }));
+    for ([_][]const []const u8{
+        &.{ "stakrr", "migrate", "x" },
+    }) |args| try testing.expectError(error.InvalidArguments, parseArgs(args));
 }
 
 test "parseArgs: cut accepts --at in any position" {

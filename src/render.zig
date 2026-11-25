@@ -31,6 +31,7 @@ const help_commands = [_]struct { name: []const u8, args: []const u8, about: []c
     },
     .{ .name = "up", .args = "", .about = "switch toward rolling work" },
     .{ .name = "down", .args = "", .about = "switch toward the base" },
+    .{ .name = "migrate", .args = "", .about = "move v0.2 single-stack state to its stack" },
     .{ .name = "version", .args = "", .about = "print the stakrr version" },
     .{ .name = "help", .args = "", .about = "show this message" },
 };

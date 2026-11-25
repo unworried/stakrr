@@ -7,6 +7,7 @@ const stack = stakrr.stack;
 const edit = stakrr.edit;
 const fix = stakrr.fix;
 const registry = stakrr.registry;
+const migrate = stakrr.migrate;
 const term = @import("term.zig");
 const Terminal = term.Terminal;
 const cli = @import("cli.zig");
@@ -77,6 +78,20 @@ fn runCommand(
             try stdout.writeAll("stack initialized on ");
             try term.styled(out, .accent, "{s}", .{options.base});
             try stdout.writeByte('\n');
+        },
+        .migrate => {
+            var result = try migrate.migrate(git);
+            defer result.deinit();
+            if (result.stack) |name| {
+                try stdout.writeAll("migrated v0.2 stack state to ");
+                try term.styled(out, .accent, "{s}", .{name});
+                try stdout.writeByte('\n');
+            } else try stdout.writeAll("no v0.2 stack state to migrate\n");
+            if (result.legacy_refs.len != 0) {
+                try term.styled(out, .warn, "v0.1 refs remain; stakrr never deletes them:\n", .{});
+                for (result.legacy_refs) |name| try stdout.print("  {s}\n", .{name});
+                try stdout.writeAll("after preserving anything you need: git update-ref -d <ref>\n");
+            }
         },
         .status => {
             // both views validate the repository before HEAD is read
@@ -258,6 +273,9 @@ fn userError(err: anyerror) ?[]const u8 {
         error.StackNameConflict => "this branch name conflicts with another stack's branches",
         error.LayerIsOtherBase => "a layer is another stack's base; keep the layers or reset that stack first",
         error.InvalidLayerPrefix => "invalid layer prefix (check --prefix or stakrr.prefix)",
+        error.NothingToMigrate => "nothing to migrate",
+        error.MigrationTargetExists => "the stack already has state; inspect refs/stakrr/stacks before migrating",
+        error.MigrationNeedsStack => "cannot tell which work branch the v0.2 state belongs to; pass --stack <work-branch>",
         error.EditInProgress => "a restack is pending " ++
             "(finish with 'stakrr continue' or 'stakrr abort')",
         error.BranchOccupied => "a required branch is checked out in another worktree",
@@ -346,7 +364,7 @@ test "exit codes distinguish usage, conflict, dirty tree and drift" {
 }
 
 test "every domain error has a user message" {
-    inline for (@typeInfo(stack.Error || edit.Error || fix.Error).error_set.error_names.?) |name| {
+    inline for (@typeInfo(stack.Error || edit.Error || fix.Error || migrate.Error).error_set.error_names.?) |name| {
         try testing.expect(userError(@field(anyerror, name)) != null);
     }
 }

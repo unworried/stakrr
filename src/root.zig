@@ -8,6 +8,7 @@ pub const registry = @import("registry.zig");
 pub const stack = @import("stack.zig");
 pub const edit = @import("edit.zig");
 pub const fix = @import("fix.zig");
+pub const migrate = @import("migrate.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());
