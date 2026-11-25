@@ -112,9 +112,12 @@ fn runCommand(
             }
         },
         .status => |options| {
-            if (options.json) return statusJson(git, out);
-            // both views validate the repository before HEAD is read
-            if (edit.readStatus(git) catch |err| switch (err) {
+            // resolve once; both views validate the repository before HEAD is read
+            try git.ensureWorkTree();
+            var refs = try registry.resolve(git);
+            defer refs.deinit(git.allocator);
+            if (options.json) return statusJson(git, out, &refs);
+            if (edit.readStatusOf(git, &refs) catch |err| switch (err) {
                 error.RefTransactionPending => null,
                 error.InvalidEditSession => blk: {
                     try stdout.writeAll("issue: edit session: invalid progress; preserve workspace files before stakrr quit\n");
@@ -128,7 +131,7 @@ fn runCommand(
                 defer if (current) |ref| git.allocator.free(ref);
                 return render.printEditStatus(out, status, current);
             }
-            var snapshot = try stack.observe(git);
+            var snapshot = try stack.observeStack(git, &refs);
             defer snapshot.deinit();
             const current = try git.head();
             defer if (current) |ref| git.allocator.free(ref);
@@ -215,15 +218,13 @@ fn runCommand(
 }
 
 /// `status --json`: the observed stack and any pending restack, combined.
-fn statusJson(git: *const Git, out: Terminal) !void {
-    var refs = try registry.resolve(git);
-    defer refs.deinit(git.allocator);
-    var session = edit.readStatus(git) catch |err| switch (err) {
+fn statusJson(git: *const Git, out: Terminal, refs: *const stakrr.layout.StackRefs) !void {
+    var session = edit.readStatusOf(git, refs) catch |err| switch (err) {
         error.RefTransactionPending, error.InvalidEditSession => null,
         else => return err,
     };
     defer if (session) |*status| status.deinit();
-    var view: ?stack.StackObservation = stack.observeStack(git, &refs) catch |err| switch (err) {
+    var view: ?stack.StackObservation = stack.observeStack(git, refs) catch |err| switch (err) {
         error.NotInitialized => if (session == null) return err else null,
         else => return err,
     };

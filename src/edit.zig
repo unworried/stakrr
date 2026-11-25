@@ -125,14 +125,23 @@ fn runLocked(mutation: *Mutation, request: Request) !void {
     }
 }
 
+/// The pending restack of the stack selected for this invocation, if any.
 pub fn readStatus(original_git: *const Git) !?Status {
+    try original_git.ensureWorkTree();
+    var refs = try registry.resolve(original_git);
+    defer refs.deinit(original_git.allocator);
+    return readStatusOf(original_git, &refs);
+}
+
+/// The pending restack of the stack `refs` names, if any.
+pub fn readStatusOf(original_git: *const Git, stack_refs: *const layout.StackRefs) !?Status {
     var context: Context = undefined;
     context.init(original_git);
     errdefer context.deinit();
     const git = &context.git;
     try git.ensureWorkTree();
     context.git.object_format = try git.objectFormat();
-    const refs = try registry.resolve(git);
+    const refs = try layout.StackRefs.init(git.allocator, stack_refs.name);
     try requirePublished(git, &refs);
     const loaded = (try checkpoint.load(git, &refs)) orelse {
         context.deinit();
