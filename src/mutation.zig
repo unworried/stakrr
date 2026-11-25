@@ -20,10 +20,12 @@ pub const Kind = enum { stack, edit, init, claim, refs };
 pub const Mutation = struct {
     git: Git,
     lock: std.Io.File,
-    stack_lock: ?std.Io.File = null,
-    /// owned with the Git allocator; null for repository-level mutations
-    refs: ?layout.StackRefs = null,
+    /// null for repository-level mutations
+    stack: ?Stack = null,
     recovered: bool,
+
+    /// The locked stack: its refs, owned with the Git allocator, and its lock.
+    pub const Stack = struct { refs: layout.StackRefs, lock: std.Io.File };
 
     pub fn repo(self: *const Mutation) *const Git {
         return &self.git;
@@ -31,18 +33,20 @@ pub const Mutation = struct {
 
     /// The locked stack's ref names. Repository-level mutations have none.
     pub fn stackRefs(self: *const Mutation) *const layout.StackRefs {
-        return &self.refs.?;
+        return &self.stack.?.refs;
     }
 
     /// The write-ahead intent ref this mutation journals through.
     pub fn intent(self: *const Mutation) []const u8 {
-        return if (self.refs) |*refs| refs.transaction else layout.transaction_ref;
+        return if (self.stack) |*held| held.refs.transaction else layout.transaction_ref;
     }
 
     pub fn deinit(self: *Mutation) void {
-        if (self.stack_lock) |file| file.close(self.git.io);
+        if (self.stack) |*held| {
+            held.lock.close(self.git.io);
+            held.refs.deinit(self.git.allocator);
+        }
         self.lock.close(self.git.io);
-        if (self.refs) |*refs| refs.deinit(self.git.allocator);
         self.* = undefined;
     }
 
@@ -120,7 +124,7 @@ pub fn begin(original: *const Git, kind: Kind) !Mutation {
     defer git.allocator.free(holder);
     const stack_lock = try coordination.acquireLock(&git, lock_name, .exclusive, holder);
     errdefer stack_lock.close(git.io);
-    var mutation: Mutation = .{ .git = git, .lock = lock, .stack_lock = stack_lock, .refs = refs, .recovered = false };
+    var mutation: Mutation = .{ .git = git, .lock = lock, .stack = .{ .refs = refs, .lock = stack_lock }, .recovered = false };
     mutation.recovered = try journal.recover(&mutation);
     if (kind != .edit and try git.readDirectRef(try types.RefName.init(refs.session)) != null)
         return error.EditInProgress;
