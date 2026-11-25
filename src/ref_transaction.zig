@@ -232,6 +232,13 @@ fn save(git: *const Git, label: []const u8, changes: []const Change, policy: typ
         if (change.old) |oid| try objects.append(git.allocator, oid);
         if (change.new) |oid| try objects.append(git.allocator, oid);
     }
+    // Types of the listed objects in one process; tag targets found below
+    // are looked up one at a time.
+    var kinds: std.StringHashMapUnmanaged([]const u8) = .empty;
+    {
+        const listed = try git.readObjectTypes(objects.items);
+        for (objects.items, listed) |oid, kind| if (kind) |name| try kinds.put(git.allocator, oid, name);
+    }
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     var parents: std.ArrayList([]const u8) = .empty;
     var entries: std.ArrayList(Git.TreeEntry) = .empty;
@@ -240,7 +247,7 @@ fn save(git: *const Git, label: []const u8, changes: []const Change, policy: typ
     while (i < objects.items.len) : (i += 1) {
         const oid = objects.items[i];
         if ((try seen.getOrPut(git.allocator, oid)).found_existing) continue;
-        const kind = try git.output(&.{ "cat-file", "-t", oid });
+        const kind = kinds.get(oid) orelse try git.output(&.{ "cat-file", "-t", oid });
         if (std.mem.eql(u8, kind, "commit")) {
             try parents.append(git.allocator, oid);
         } else if (std.mem.eql(u8, kind, "tag")) {

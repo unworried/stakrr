@@ -378,14 +378,15 @@ pub const Git = struct {
         return std.mem.startsWith(u8, name, "refs/heads/") or std.mem.startsWith(u8, name, "refs/stakrr/");
     }
 
+    /// A loose ref file or symlink exists; a directory of refs does not count.
     fn looseRefExists(self: *const Git, ref_name: RefName) !bool {
         const file = try self.looseRefPath(ref_name.bytes);
         defer self.allocator.free(file);
-        Io.Dir.cwd().access(self.io, file, .{ .follow_symlinks = false }) catch |err| switch (err) {
-            error.FileNotFound => return false,
+        const stat = Io.Dir.cwd().statFile(self.io, file, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => return false,
             else => return err,
         };
-        return true;
+        return stat.kind != .directory;
     }
 
     fn symbolic(self: *const Git, ref_name: RefName, target: []const u8) error{SymbolicRef} {
@@ -539,6 +540,29 @@ pub const Git = struct {
     pub fn branchCommitAlloc(self: *const Git, branch: BranchRef) ![]u8 {
         const value = try self.branchCommit(branch);
         return try value.dupeHex(self.allocator);
+    }
+
+    /// Each object's type, in one Git process; null when it is missing.
+    /// The result borrows Git's output, so call it with a command arena.
+    pub fn readObjectTypes(self: *const Git, oids: []const []const u8) ![]?[]const u8 {
+        const kinds = try self.allocator.alloc(?[]const u8, oids.len);
+        @memset(kinds, null);
+        if (oids.len == 0) return kinds;
+        var request: std.ArrayList(u8) = .empty;
+        defer request.deinit(self.allocator);
+        for (oids) |oid| {
+            _ = try self.parseOid(oid);
+            try request.print(self.allocator, "{s}\n", .{oid});
+        }
+        const raw = try self.inputOutputRaw(&.{ "cat-file", "--batch-check=%(objecttype)" }, request.items);
+        var lines = std.mem.splitScalar(u8, raw, '\n');
+        for (kinds) |*kind| {
+            const line = lines.next() orelse return error.InvalidGitOutput;
+            // `<oid> missing` carries a space; a type never does
+            if (std.mem.indexOfScalar(u8, line, ' ') == null) kind.* = line;
+        }
+        if (!std.mem.eql(u8, lines.rest(), "")) return error.InvalidGitOutput;
+        return kinds;
     }
 
     /// The commit each OID peels to, in one Git process; null when it is
