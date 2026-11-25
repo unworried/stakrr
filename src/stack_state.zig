@@ -31,7 +31,8 @@ pub const StackState = struct {
     /// A layer's cut name: its branch without `refs/heads/` and the layer
     /// prefix. Null for branches outside the prefix or an empty remainder.
     pub fn layerName(self: StackState, branch: []const u8) ?[]const u8 {
-        const short = if (std.mem.startsWith(u8, branch, layout.branch_prefix)) branch[layout.branch_prefix.len..] else return null;
+        if (!std.mem.startsWith(u8, branch, layout.branch_prefix)) return null;
+        const short = branch[layout.branch_prefix.len..];
         if (!std.mem.startsWith(u8, short, self.layer_prefix) or short.len == self.layer_prefix.len) return null;
         return short[self.layer_prefix.len..];
     }

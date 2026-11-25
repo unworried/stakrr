@@ -11,7 +11,6 @@ pub const Error = error{ NoStack, AmbiguousStack, LegacyStateFound, InvalidStack
 pub const Entry = struct {
     /// the work branch's short name
     name: []const u8,
-    manifest_oid: []const u8,
     /// null when the manifest is unreadable; such a stack claims only its name
     state: ?model.StackState,
 };
@@ -30,9 +29,7 @@ pub const Index = struct {
     pub fn owner(self: *const Index, branch: []const u8) ?*const Entry {
         if (!std.mem.startsWith(u8, branch, layout.branch_prefix)) return null;
         for (self.entries) |*entry| {
-            if (eql(entry.name, branch[layout.branch_prefix.len..])) return entry;
-            const state = entry.state orelse continue;
-            for (state.layers) |layer| if (eql(layer.branch.name.bytes, branch)) return entry;
+            if (eql(entry.name, branch[layout.branch_prefix.len..]) or isLayer(entry, branch)) return entry;
         }
         return null;
     }
@@ -57,11 +54,6 @@ pub const Index = struct {
             if (eql(state.base_branch.name.bytes, branch)) try out.append(a, entry);
         }
     }
-
-    pub fn find(self: *const Index, name: []const u8) ?*const Entry {
-        for (self.entries) |*entry| if (eql(entry.name, name)) return entry;
-        return null;
-    }
 };
 
 pub fn index(parent: *const Git) !Index {
@@ -81,7 +73,7 @@ pub fn index(parent: *const Git) !Index {
     const format = try git.objectFormat();
     for (listed.refs, entries, 0..) |*ref, *entry, i| {
         const name = ref.name.bytes[layout.stacks_prefix.len..];
-        entry.* = .{ .name = name, .manifest_oid = specs[2 * i], .state = null };
+        entry.* = .{ .name = name, .state = null };
         const commit = objects.objects[2 * i] orelse continue;
         const blob = objects.objects[2 * i + 1] orelse continue;
         if (!eql(commit.kind, "commit") or !eql(blob.kind, "blob")) continue;
@@ -89,7 +81,6 @@ pub fn index(parent: *const Git) !Index {
             error.InvalidManifest, error.UnsupportedManifestVersion => continue,
             else => return err,
         };
-        // Owned by the index arena; never deinit separately.
         const work = loaded.value.work_branch.name.bytes;
         if (eql(work[layout.branch_prefix.len..], name)) entry.state = loaded.value;
     }
@@ -264,18 +255,19 @@ pub fn overview(parent: *const Git) !Overview {
     const summaries = try a.alloc(Summary, idx.entries.len);
     for (idx.entries, summaries) |*entry, *out| {
         const refs = try layout.StackRefs.init(a, entry.name);
-        var layers: std.ArrayList([]const u8) = .empty;
+        const layers: []const model.Layer = if (entry.state) |state| state.layers else &.{};
+        const layer_names = try a.alloc([]const u8, layers.len);
+        for (layers, layer_names) |layer, *name| name.* = layer.branch.name.bytes;
         var worktrees: std.ArrayList([]const u8) = .empty;
         for (checkouts) |checkout| {
             const checked = checkout.branch orelse continue;
             if (eql(checked, refs.work) or isLayer(entry, checked)) try worktrees.append(a, checkout.path);
         }
-        if (entry.state) |state| for (state.layers) |layer| try layers.append(a, layer.branch.name.bytes);
         out.* = .{
             .name = entry.name,
             .base = if (entry.state) |state| state.base_branch.name.bytes else null,
             .layer_prefix = if (entry.state) |state| state.layer_prefix else null,
-            .layers = layers.items,
+            .layers = layer_names,
             .worktrees = worktrees.items,
             .session = try sessionPhase(&git, refs.session),
             .pending = exists(&git, refs.transaction) catch |err| switch (err) {
