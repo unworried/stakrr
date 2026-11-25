@@ -277,15 +277,65 @@ pub const Git = struct {
     pub fn requireDirectRef(self: *const Git, ref_name: RefName) !void {
         const target = (try self.query(&.{ "symbolic-ref", "--quiet", "--no-recurse", ref_name.bytes }, 1)) orelse return;
         defer self.allocator.free(target);
-        if (self.diagnostics) |diag| {
-            var buf: [1024]u8 = undefined;
-            diag.record(std.fmt.bufPrint(&buf, "symbolic ref {s} points to {s}; restore a direct ref before retrying", .{ ref_name.bytes, target }) catch "managed refs must be direct, not symbolic");
-        }
-        return error.SymbolicRef;
+        return self.symbolic(ref_name, target);
     }
 
     /// Read a direct ref OID, distinguishing absence from a Git failure.
     pub fn readDirectRef(self: *const Git, ref_name: RefName) !?Oid {
+        var out: [1]?Oid = undefined;
+        try self.readDirectRefs(&.{ref_name}, &out);
+        return out[0];
+    }
+
+    /// Read direct ref OIDs, usually in one Git process: `out[i]` is null
+    /// when `names[i]` is absent. A symbolic ref fails as in `readDirectRef`.
+    pub fn readDirectRefs(self: *const Git, names: []const RefName, out: []?Oid) !void {
+        std.debug.assert(names.len == out.len);
+        @memset(out, null);
+        if (names.len == 0) return;
+        const batched = for (names) |name| {
+            if (!sharedRef(name.bytes)) break false;
+        } else try self.filesRefs();
+        if (!batched) {
+            for (names, out) |name, *oid| oid.* = try self.readDirectRefOne(name);
+            return;
+        }
+        const format = try self.objectFormat();
+        const args = try self.allocator.alloc([]const u8, names.len + 2);
+        defer self.allocator.free(args);
+        args[0] = "for-each-ref";
+        args[1] = "--format=%(refname)%09%(objectname)%09%(symref)";
+        for (names, args[2..]) |name, *arg| arg.* = name.bytes;
+        const raw = try self.output(args);
+        defer self.allocator.free(raw);
+        const listed = try self.allocator.alloc(bool, names.len);
+        defer self.allocator.free(listed);
+        @memset(listed, false);
+        // Patterns also match refs below a name; keep exact names only.
+        var lines = std.mem.tokenizeScalar(u8, raw, '\n');
+        while (lines.next()) |line| {
+            var fields = std.mem.splitScalar(u8, line, '\t');
+            const name = fields.next() orelse return error.InvalidGitOutput;
+            const hex = fields.next() orelse return error.InvalidGitOutput;
+            const target = fields.next() orelse return error.InvalidGitOutput;
+            if (fields.next() != null) return error.InvalidGitOutput;
+            for (names, out, listed) |wanted, *oid, *seen| {
+                if (!std.mem.eql(u8, wanted.bytes, name)) continue;
+                if (target.len != 0) return self.symbolic(wanted, target);
+                oid.* = Oid.init(format, hex) catch return error.InvalidGitOutput;
+                seen.* = true;
+            }
+        }
+        // for-each-ref omits dangling symbolic refs and malformed loose refs.
+        // A name it left out is absent unless a loose file exists, which the
+        // single-ref path then interprets.
+        for (names, out, listed) |name, *oid, seen| {
+            if (seen or !try self.looseRefExists(name)) continue;
+            oid.* = try self.readDirectRefOne(name);
+        }
+    }
+
+    fn readDirectRefOne(self: *const Git, ref_name: RefName) !?Oid {
         // symbolic-ref also distinguishes malformed loose refs from absence.
         try self.requireDirectRef(ref_name);
         const raw = (try self.query(&.{
@@ -304,6 +354,29 @@ pub const Git = struct {
             error.InvalidOid => error.InvalidGitOutput,
             else => err,
         };
+    }
+
+    /// Branches and stakrr refs live in the common directory for every worktree.
+    fn sharedRef(name: []const u8) bool {
+        return std.mem.startsWith(u8, name, "refs/heads/") or std.mem.startsWith(u8, name, "refs/stakrr/");
+    }
+
+    fn looseRefExists(self: *const Git, ref_name: RefName) !bool {
+        const file = try self.looseRefPath(ref_name.bytes);
+        defer self.allocator.free(file);
+        Io.Dir.cwd().access(self.io, file, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => return false,
+            else => return err,
+        };
+        return true;
+    }
+
+    fn symbolic(self: *const Git, ref_name: RefName, target: []const u8) error{SymbolicRef} {
+        if (self.diagnostics) |diag| {
+            var buf: [1024]u8 = undefined;
+            diag.record(std.fmt.bufPrint(&buf, "symbolic ref {s} points to {s}; restore a direct ref before retrying", .{ ref_name.bytes, target }) catch "managed refs must be direct, not symbolic");
+        }
+        return error.SymbolicRef;
     }
 
     /// Owned hexadecimal bytes for the persisted snapshot/checkpoint codecs.
@@ -533,22 +606,22 @@ pub const Git = struct {
 
     /// Ref discovery reads loose ref files, so it needs the files backend.
     fn requireFilesRefs(self: *const Git) !void {
-        const known = if (self.cache) |cache| cache.files_refs else null;
-        const files = known orelse blk: {
-            const storage = try self.configGet("extensions.refStorage");
-            defer if (storage) |name| self.allocator.free(name);
-            const value = if (storage) |name| std.mem.eql(u8, name, "files") else true;
-            if (self.cache) |cache| cache.files_refs = value;
-            break :blk value;
-        };
-        if (!files) return error.UnsupportedRefStorage;
+        if (!try self.filesRefs()) return error.UnsupportedRefStorage;
+    }
+
+    fn filesRefs(self: *const Git) !bool {
+        if (self.cache) |cache| if (cache.files_refs) |known| return known;
+        const storage = try self.configGet("extensions.refStorage");
+        defer if (storage) |name| self.allocator.free(name);
+        const files = if (storage) |name| std.mem.eql(u8, name, "files") else true;
+        if (self.cache) |cache| cache.files_refs = files;
+        return files;
     }
 
     /// Where loose refs named `base` live. Branches and stakrr refs are shared
     /// by every worktree, so they sit in the common directory.
     fn looseRefPath(self: *const Git, base: []const u8) ![]u8 {
-        if (!std.mem.eql(u8, base, "refs/heads") and !std.mem.startsWith(u8, base, "refs/heads/") and
-            !std.mem.eql(u8, base, "refs/stakrr") and !std.mem.startsWith(u8, base, "refs/stakrr/"))
+        if (!sharedRef(base) and !std.mem.eql(u8, base, "refs/heads") and !std.mem.eql(u8, base, "refs/stakrr"))
             return self.path(&.{ "rev-parse", "--git-path", base });
         const common = try self.commonDir();
         defer self.allocator.free(common);
