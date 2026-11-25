@@ -17,20 +17,24 @@ owners. See [Git command flows](git-flow.md) for the command contract and
 | `operation.zig` | Completed records with manifests, branch movements, rescue objects and history links |
 | `edit.zig` | Workspace lifecycle, replay, publication, checkout, abort and archival |
 | `fix.zig` | Object-only folding of staged changes and completed fix records |
-| `mutation.zig` | Shared mutation lock, recovery and guarded publication |
+| `mutation.zig` | Repository and stack locks, recovery and guarded publication |
+| `registry.zig` | Read-only stack discovery, ownership index and stack resolution |
+| `migrate.zig` | One-time move of v0.2 single-stack refs into per-stack refs |
 | `ref_transaction.zig` | Interrupted publication intent and recovery |
 | `ref_backend.zig` | Git ref protocol and direct-ref checks under Git's locks |
 | `layout.zig` | Persisted ref names and checkpoint/publication format versions |
 
-`refs/stakrr/state` is the sole authoritative stack root. Its commit contains
-`stack.json`: base branch, work branch, anchor OID and ordered layers with branch
-names and recorded boundary OIDs. Branch names are layer identity. The commit
+`refs/stakrr/stacks/<work>` is the sole authoritative root of the stack named by
+its work branch. Its commit contains `stack.json`: base branch, work branch, layer
+prefix, anchor OID and ordered layers with branch names and recorded boundary OIDs. Branch names are layer identity. The commit
 parents its anchor and boundaries, deduplicated in that order, so referenced
 objects remain readable after reflog expiry and pruning.
 
-`refs/stakrr/edit` holds active progress; `refs/stakrr/oplog` holds completed
-operations and retained checkpoints. `refs/stakrr/transaction` retains temporary
-publication intent. All persisted formats use version 1. During active development,
+`refs/stakrr/sessions/<work>` holds active progress; `refs/stakrr/oplogs/<work>`
+holds completed operations and retained checkpoints. `refs/stakrr/transactions/<work>`
+retains a stack's temporary publication intent and `refs/stakrr/transaction` the
+repository-level one. Membership comes from manifests only, so stacks sharing a
+base or a layer prefix stay independent; each branch belongs to at most one stack. All persisted formats use version 1. During active development,
 schemas change directly without increasing their version tags.
 
 ## Observation and mutation
@@ -43,8 +47,8 @@ comes from sorting live history.
 
 Owned observations expose unavailable counts, tips and stale indicators explicitly.
 Status can render partial evidence and structured issues. Mutations require a
-strict snapshot and command-specific eligibility checks. Unexpected namespace
-branches are reported and never adopted.
+strict snapshot and command-specific eligibility checks. Branches a manifest does
+not list are never adopted.
 
 Workflows acquire mutation contexts directly before reading expected values.
 Publication compares and swaps the manifest with affected branches, repeats

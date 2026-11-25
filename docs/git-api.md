@@ -1,7 +1,7 @@
 # Git API
 
 `Git` provides queries, object plumbing, and constructors for validated values.
-`Mutation` owns the common repository lock and performs ref publication,
+`Mutation` owns the repository and stack locks and performs ref publication,
 checkout and replay. The internal
 `ref_transaction.zig` journal retains interrupted publication intent;
 `ref_backend.zig` implements the update-ref handshake and direct-ref checks while
@@ -34,7 +34,11 @@ ref locks to protect against symbolic substitution.
 malformed refs, invalid Git output, and process failures return errors.
 `listDirectRefs(prefix)` returns a complete direct-ref listing or an error. It
 checks loose names under the requested prefix before accepting Git's listing,
-and refuses unsupported ref storage.
+and refuses unsupported ref storage. `readObjects(specs)` reads several objects
+with one `cat-file --batch`; missing objects are null and contents borrow the
+returned buffer. `configGet` reads repository-local config only;
+`configGetEffective` reads the value Git would use (worktree, local, global,
+system), as for `stakrr.prefix` and `stakrr.lockTimeout`.
 
 `resolveCommit(revision)` interprets a user revision expression. Managed branches
 use `branchCommit(BranchRef)`, which first reads their exact direct ref and then
@@ -67,15 +71,20 @@ defer snapshot.deinit();
 // Compute new objects and retain every expected old value.
 const updates = [_]Git.RefUpdate{
     try git.updateRef(branch_name, old_hex, new_hex),
-    try git.verifyRef(layout.state_ref, manifest_oid),
+    try git.verifyRef(mutation.stackRefs().manifest, manifest_oid),
 };
 try mutation.publish(.{ .message = label, .updates = &updates });
 ```
 
 Workflows call `mutation.begin(git, kind)` directly. `.stack` requires a worktree,
-acquires the common lock, recovers publication and refuses active progress. `.edit`
-allows progress; `.refs` also supports bare repositories. Git plumbing exposes no
-workflow acquisition helpers.
+resolves the stack (`registry.resolve`), takes the repository lock shared and the
+stack's lock exclusive, recovers that stack's publication and refuses its active
+progress. `.edit` allows progress; `.init` names the stack after the current
+branch. `.refs` takes the repository lock exclusive, recovers repository-level
+intent and supports bare repositories. `mutation.stackRefs()` gives the resolved
+`layout.StackRefs` (manifest, session, oplog and transaction names); code holding
+a mutation reads ref names from it rather than taking them as parameters. Git
+plumbing exposes no workflow acquisition helpers.
 
 Checkout and replay methods also live on the context: `switchBranch(BranchRef)`,
 `cherryPick(Oid)` and `commitResolution()`.
@@ -112,7 +121,8 @@ state; `state_store.zig` handles commit-backed loading and retention. Observatio
 own an arena and expose unavailable evidence explicitly; strict mutation snapshots
 remain separate.
 
-The common lock coordinates stakrr processes. Ordinary Git writers do not take
+The repository and stack locks coordinate stakrr processes; see
+[Stacks and ownership](git-flow.md#stacks-and-ownership). Ordinary Git writers do not take
 it; expected-OID transactions and validation under Git's ref locks remain
 necessary. Worktree occupancy checks are observations, not a repository-wide
 lock on external Git operations.
