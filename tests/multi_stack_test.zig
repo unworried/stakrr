@@ -413,28 +413,38 @@ test "a detached HEAD in a repository without stacks resolves to no stack" {
     try testing.expectError(error.NotInitialized, stack.inspect(&repo.git));
 }
 
-test "an interrupted init does not claim its base for resolution" {
+/// A pending intent for stack `other` with one change to refs/heads/main.
+fn pendingIntent(repo: *const Repo, old: []const u8, new: []const u8) !void {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const git = repo.git.withAllocator(arena.allocator());
+    const json = try std.fmt.allocPrint(git.allocator, "{{\"changes\":[{{\"name\":\"refs/heads/main\",\"old\":\"{s}\",\"new\":\"{s}\"}}]}}", .{ old, new });
+    const tree = try git.writeTree(&.{.{ .name = "transaction.json", .oid = try git.writeBlob(json) }});
+    try git.exec(&.{ "update-ref", "refs/stakrr/transactions/other", try git.commitTree(tree, &.{}, "intent") });
+}
+
+test "a pending intent claims only the branches it writes" {
     var repo = try Repo.init();
     defer repo.deinit();
     try fixture.setup(&repo);
-    const other = try worktree(&repo, "other", "other");
-    defer other.cwd.?.close(testing.io);
-    try commit(&other, "other work");
-    try cli.installFaultShim(&repo);
-    try repo.env.put("STAKRR_TEST_PARTIAL_LABEL", "stakrr: init");
-    const stopped = try cli.runAt(&repo, &.{ "init", "--base", "main" }, other.cwd.?);
-    defer stopped.deinit();
-    try stopped.expectKilled();
-    _ = repo.env.swapRemove("STAKRR_TEST_PARTIAL_LABEL");
-    try testing.expect(try repo.hasRef("refs/stakrr/transactions/other"));
-
-    // `main` is only verified by that intent; it still resolves by base
+    const main = (try repo.readRef("refs/heads/main")).?;
+    defer testing.allocator.free(main);
     const base = try worktree(&repo, "base", "unused");
     defer base.cwd.?.close(testing.io);
     try base.exec(&.{ "switch", "-q", "main" });
-    var refs = try registry.resolve(&base);
-    defer refs.deinit(testing.allocator);
-    try testing.expectEqualStrings("work", refs.name);
+
+    // verify-only, as when a write only requires `main` to stay put
+    try pendingIntent(&repo, main, main);
+    var verified = try registry.resolve(&base);
+    defer verified.deinit(testing.allocator);
+    try testing.expectEqualStrings("work", verified.name);
+
+    const other = try repo.commit("elsewhere");
+    defer testing.allocator.free(other);
+    try pendingIntent(&repo, main, other);
+    var written = try registry.resolve(&base);
+    defer written.deinit(testing.allocator);
+    try testing.expectEqualStrings("other", written.name);
 }
 
 test "stacks reports symbolic session and intent refs instead of failing" {
