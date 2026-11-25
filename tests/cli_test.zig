@@ -342,6 +342,8 @@ test "cli: mutation lock is shared across worktrees and leaves user state unchan
         var repo = try Repo.initOptions(.{ .object_format = format });
         defer repo.deinit();
         try setup(&repo);
+        // fail at once instead of waiting for the held lock
+        try repo.exec(&.{ "config", "stakrr.lockTimeout", "0" });
         try repo.exec(&.{ "worktree", "add", "-q", "linked", "main" });
         var linked = try repo.tmp.dir.openDir(testing.io, "linked", .{});
         defer linked.close(testing.io);
@@ -433,6 +435,7 @@ test "cli: mutation lock preserves a separate Git directory path ending in a new
     const git_dir = try repo.tmp.dir.realPathFileAlloc(testing.io, "storage\n", testing.allocator);
     defer testing.allocator.free(git_dir);
     try repo.env.put("GIT_DIR", git_dir);
+    try repo.exec(&.{ "config", "stakrr.lockTimeout", "0" });
     {
         const guard = try repo.tmp.dir.createFile(testing.io, "storage\n/stakrr.lock", .{
             .truncate = false,

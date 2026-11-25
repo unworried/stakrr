@@ -278,6 +278,60 @@ test "an empty prefix cuts bare names and invalid prefixes write nothing" {
     try testing.expectError(error.LayerExists, stack.cut(&repo.git, "main", null));
 }
 
+test "stack locks exclude only their stack; the repository lock excludes all" {
+    var repo = try Repo.init();
+    defer repo.deinit();
+    try fixture.setup(&repo);
+    const other = try secondStack(&repo, "jack/");
+    defer other.cwd.?.close(testing.io);
+    try repo.exec(&.{ "config", "stakrr.lockTimeout", "0" });
+    const common = try repo.git.output(&.{ "rev-parse", "--path-format=absolute", "--git-common-dir" });
+    defer testing.allocator.free(common);
+    {
+        const name = try stakrr.coordination.stackLockName(testing.allocator, "work");
+        defer testing.allocator.free(name);
+        const path = try std.fs.path.join(testing.allocator, &.{ common, name });
+        defer testing.allocator.free(path);
+        const guard = try std.Io.Dir.cwd().createFile(testing.io, path, .{ .truncate = false, .lock = .exclusive });
+        defer guard.close(testing.io);
+        try testing.expectError(error.MutationInProgress, stack.navigate(&repo.git, .down));
+        try commit(&other, "while work is locked");
+        try stack.cut(&other, "api", null);
+    }
+    {
+        const path = try std.fs.path.join(testing.allocator, &.{ common, "stakrr.lock" });
+        defer testing.allocator.free(path);
+        const guard = try std.Io.Dir.cwd().createFile(testing.io, path, .{ .truncate = false, .lock = .exclusive });
+        defer guard.close(testing.io);
+        try testing.expectError(error.MutationInProgress, stack.navigate(&repo.git, .down));
+        try testing.expectError(error.MutationInProgress, stack.navigate(&other, .down));
+    }
+    try testing.expect(try stack.navigate(&other, .down));
+}
+
+fn releaseLater(io: std.Io, file: std.Io.File, ms: i64) !void {
+    try io.sleep(.fromMilliseconds(ms), .awake);
+    file.close(io);
+}
+
+test "a stack lock released within stakrr.lockTimeout lets the command wait and succeed" {
+    var repo = try Repo.init();
+    defer repo.deinit();
+    try fixture.setup(&repo);
+    try repo.exec(&.{ "config", "stakrr.lockTimeout", "5000" });
+    const common = try repo.git.output(&.{ "rev-parse", "--path-format=absolute", "--git-common-dir" });
+    defer testing.allocator.free(common);
+    const name = try stakrr.coordination.stackLockName(testing.allocator, "work");
+    defer testing.allocator.free(name);
+    const path = try std.fs.path.join(testing.allocator, &.{ common, name });
+    defer testing.allocator.free(path);
+    const guard = try std.Io.Dir.cwd().createFile(testing.io, path, .{ .truncate = false, .lock = .exclusive });
+    var release = try testing.io.concurrent(releaseLater, .{ testing.io, guard, 300 });
+    defer release.cancel(testing.io) catch {};
+    try testing.expect(try stack.navigate(&repo.git, .down));
+    try release.await(testing.io);
+}
+
 test "cli: an ambiguous base lists the stacks to choose from" {
     var repo = try Repo.init();
     defer repo.deinit();

@@ -218,7 +218,7 @@ fn fail(
         stderr.print(" unexpected failure ({s})\n", .{@errorName(err)}) catch {};
     }
 
-    if (err == error.GitFailed or err == error.SymbolicRef or err == error.RefTransactionChanged) {
+    if (err == error.GitFailed or err == error.SymbolicRef or err == error.RefTransactionChanged or err == error.MutationInProgress) {
         if (diagnostics) |diag| {
             if (diag.len != 0) {
                 term.styled(errout, .dim, "git:", .{}) catch {};

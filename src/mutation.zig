@@ -1,4 +1,6 @@
-//! A mutation owns the common lock from recovery through publication.
+//! A mutation owns its locks from recovery through publication: the shared
+//! repository lock plus its stack's exclusive lock, or the repository lock
+//! exclusively for repository-level writes.
 const std = @import("std");
 const Git = @import("git.zig").Git;
 const types = @import("git_types.zig");
@@ -15,6 +17,7 @@ pub const Kind = enum { stack, edit, init, refs };
 pub const Mutation = struct {
     git: Git,
     lock: std.Io.File,
+    stack_lock: ?std.Io.File = null,
     /// owned with the Git allocator; null for repository-level mutations
     refs: ?layout.StackRefs = null,
     recovered: bool,
@@ -34,6 +37,7 @@ pub const Mutation = struct {
     }
 
     pub fn deinit(self: *Mutation) void {
+        if (self.stack_lock) |file| file.close(self.git.io);
         self.lock.close(self.git.io);
         if (self.refs) |*refs| refs.deinit(self.git.allocator);
         self.* = undefined;
@@ -101,26 +105,47 @@ pub fn begin(original: *const Git, kind: Kind) !Mutation {
         else => try registry.resolve(&git),
     };
     errdefer refs.deinit(git.allocator);
-    const lock = try coordination.acquireLock(&git);
+    const lock = try sharedRepoLock(&git);
     errdefer lock.close(git.io);
     if (try registry.hasLegacyState(&git)) return error.LegacyStateFound;
-    // One lock covers the repository: recover its pending intent, then the stack's.
-    var mutation: Mutation = .{ .git = git, .lock = lock, .recovered = false };
+    const lock_name = try coordination.stackLockName(git.allocator, refs.name);
+    defer git.allocator.free(lock_name);
+    const holder = try std.fmt.allocPrint(git.allocator, "stack {s}", .{refs.name});
+    defer git.allocator.free(holder);
+    const stack_lock = try coordination.acquireLock(&git, lock_name, .exclusive, holder);
+    errdefer stack_lock.close(git.io);
+    var mutation: Mutation = .{ .git = git, .lock = lock, .stack_lock = stack_lock, .refs = refs, .recovered = false };
     mutation.recovered = try journal.recover(&mutation);
-    mutation.refs = refs;
-    mutation.recovered = try journal.recover(&mutation) or mutation.recovered;
     if (kind != .edit and try git.readDirectRef(try types.RefName.init(refs.session)) != null)
         return error.EditInProgress;
     return mutation;
 }
 
-/// Repository-level writes own no stack.
+/// Repository-level writes exclude every stack mutation.
 fn beginRepo(git: *const Git) !Mutation {
-    const lock = try coordination.acquireLock(git);
+    const lock = try coordination.acquireLock(git, coordination.repo_lock, .exclusive, "repository");
     errdefer lock.close(git.io);
     var mutation: Mutation = .{ .git = git.*, .lock = lock, .recovered = false };
     mutation.recovered = try journal.recover(&mutation);
     return mutation;
+}
+
+/// Take the repository lock shared. A pending repository-level intent is
+/// recovered first under the exclusive lock, so no stack writes over it.
+fn sharedRepoLock(git: *const Git) !std.Io.File {
+    const intent = try types.RefName.init(layout.transaction_ref);
+    var lock = try coordination.acquireLock(git, coordination.repo_lock, .shared, "");
+    if (try git.readDirectRef(intent) == null) return lock;
+    lock.close(git.io);
+    {
+        var repo_mutation = try beginRepo(git);
+        repo_mutation.deinit();
+    }
+    lock = try coordination.acquireLock(git, coordination.repo_lock, .shared, "");
+    errdefer lock.close(git.io);
+    // Another repository-level writer started in between; let it finish.
+    if (try git.readDirectRef(intent) != null) return error.RefTransactionPending;
+    return lock;
 }
 
 /// Shared by initial publication and recovery. Workflows never supply a second

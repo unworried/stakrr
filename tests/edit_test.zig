@@ -335,6 +335,8 @@ test "the common directory lock excludes mutations from every worktree" {
     var repo = try Repo.init();
     defer repo.deinit();
     try setup(&repo);
+    // fail at once instead of waiting for the held lock
+    try repo.exec(&.{ "config", "stakrr.lockTimeout", "0" });
     const other = try linked(&repo, "linked", "main");
     defer other.cwd.?.close(testing.io);
     const common = try repo.git.output(
