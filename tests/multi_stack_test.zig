@@ -436,3 +436,21 @@ test "an interrupted init does not claim its base for resolution" {
     defer refs.deinit(testing.allocator);
     try testing.expectEqualStrings("work", refs.name);
 }
+
+test "stacks reports symbolic session and intent refs instead of failing" {
+    var repo = try Repo.init();
+    defer repo.deinit();
+    try fixture.setup(&repo);
+    const other = try secondStack(&repo, "jack/");
+    defer other.cwd.?.close(testing.io);
+    try repo.exec(&.{ "symbolic-ref", "refs/stakrr/sessions/other", "refs/heads/main" });
+    try repo.exec(&.{ "symbolic-ref", "refs/stakrr/transactions/other", "refs/heads/main" });
+    var overview = try registry.overview(&repo.git);
+    defer overview.deinit();
+    try testing.expectEqual(@as(usize, 2), overview.stacks.len);
+    for (overview.stacks) |summary| {
+        const broken = std.mem.eql(u8, summary.name, "other");
+        try testing.expectEqual(broken, summary.pending);
+        if (broken) try testing.expectEqualStrings("invalid", summary.session.?) else try testing.expect(summary.session == null);
+    }
+}

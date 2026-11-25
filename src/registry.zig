@@ -42,9 +42,8 @@ pub const Index = struct {
     pub fn conflicting(self: *const Index, branch: []const u8, except: ?[]const u8) ?*const Entry {
         for (self.entries) |*entry| {
             if (except) |name| if (eql(entry.name, name)) continue;
-            var work: [1024]u8 = undefined;
-            const work_ref = std.fmt.bufPrint(&work, layout.branch_prefix ++ "{s}", .{entry.name}) catch continue;
-            if (model.conflict(work_ref, branch)) return entry;
+            if (std.mem.startsWith(u8, branch, layout.branch_prefix) and
+                model.conflict(entry.name, branch[layout.branch_prefix.len..])) return entry;
             const state = entry.state orelse continue;
             for (state.layers) |layer| if (model.conflict(layer.branch.name.bytes, branch)) return entry;
         }
@@ -160,8 +159,8 @@ fn exists(git: *const Git, name: []const u8) !bool {
 
 /// A symbolic ref counts as present, so commands reach it and report it.
 fn hasStackRef(git: *const Git, comptime prefix: []const u8, name: []const u8) !bool {
-    var buf: [1024]u8 = undefined;
-    const ref = std.fmt.bufPrint(&buf, prefix ++ "{s}", .{name}) catch return false;
+    const ref = try std.fmt.allocPrint(git.allocator, prefix ++ "{s}", .{name});
+    defer git.allocator.free(ref);
     return exists(git, ref) catch |err| switch (err) {
         error.SymbolicRef => true,
         else => err,
@@ -279,7 +278,10 @@ pub fn overview(parent: *const Git) !Overview {
             .layers = layers.items,
             .worktrees = worktrees.items,
             .session = try sessionPhase(&git, refs.session),
-            .pending = try exists(&git, refs.transaction),
+            .pending = exists(&git, refs.transaction) catch |err| switch (err) {
+                error.SymbolicRef => true,
+                else => return err,
+            },
             .valid = entry.state != null,
         };
     }
@@ -292,8 +294,13 @@ fn isLayer(entry: *const Entry, branch: []const u8) bool {
     return false;
 }
 
+/// A session ref that cannot be read reports as "invalid", never as an error,
+/// so one damaged stack does not hide the others.
 fn sessionPhase(git: *const Git, session_ref: []const u8) !?[]const u8 {
-    const oid = (try git.readDirectRefAlloc(try types.RefName.init(session_ref))) orelse return null;
+    const oid = (git.readDirectRefAlloc(try types.RefName.init(session_ref)) catch |err| switch (err) {
+        error.SymbolicRef => return "invalid",
+        else => return err,
+    }) orelse return null;
     const path = try std.fmt.allocPrint(git.allocator, "{s}:session.json", .{oid});
     const raw = git.outputRaw(&.{ "cat-file", "blob", path }) catch |err| switch (err) {
         error.GitFailed => return "invalid",
