@@ -22,20 +22,19 @@ pub fn requireOwner(refs: *const layout.StackRefs, state: model.StackState) !voi
 }
 pub fn loadAt(git: *const Git, oid: []const u8) !model.Owned {
     _ = try git.parseOid(oid);
-    const kind = git.output(&.{ "cat-file", "-t", oid }) catch |err| switch (err) {
-        error.GitFailed => return error.InvalidManifest,
-        else => return err,
-    };
-    defer git.allocator.free(kind);
-    if (!std.mem.eql(u8, kind, "commit")) return error.InvalidManifest;
     const path = try std.fmt.allocPrint(git.allocator, "{s}:stack.json", .{oid});
     defer git.allocator.free(path);
-    const raw = git.outputRaw(&.{ "cat-file", "blob", path }) catch |err| switch (err) {
-        error.GitFailed => return error.InvalidManifest,
-        else => return err,
-    };
-    defer git.allocator.free(raw);
-    return model.decode(git.allocator, try git.objectFormat(), raw);
+    var objects = try git.readObjects(&.{ oid, path });
+    defer objects.deinit(git.allocator);
+    return decodeObjects(git.allocator, try git.objectFormat(), objects.objects[0], objects.objects[1]);
+}
+/// A manifest read as `<oid>` and `<oid>:stack.json`: a commit whose tree
+/// holds the encoded state. Anything else is an invalid manifest.
+pub fn decodeObjects(allocator: std.mem.Allocator, format: @import("git_types.zig").ObjectFormat, commit: ?Git.Blobs.Object, blob: ?Git.Blobs.Object) !model.Owned {
+    const c = commit orelse return error.InvalidManifest;
+    const b = blob orelse return error.InvalidManifest;
+    if (!std.mem.eql(u8, c.kind, "commit") or !std.mem.eql(u8, b.kind, "blob")) return error.InvalidManifest;
+    return model.decode(allocator, format, b.data);
 }
 /// All metadata OIDs are actual parents, in anchor/layer order without duplicates.
 pub fn create(git: *const Git, state: model.StackState) ![]u8 {

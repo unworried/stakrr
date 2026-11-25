@@ -5,6 +5,7 @@ const Git = @import("git.zig").Git;
 const types = @import("git_types.zig");
 const layout = @import("layout.zig");
 const model = @import("stack_state.zig");
+const store = @import("state_store.zig");
 
 pub const Error = error{ NoStack, AmbiguousStack, LegacyStateFound, InvalidStackName };
 
@@ -74,15 +75,11 @@ pub fn index(parent: *const Git) !Index {
     for (listed.refs, entries, 0..) |*ref, *entry, i| {
         const name = ref.name.bytes[layout.stacks_prefix.len..];
         entry.* = .{ .name = name, .state = null };
-        const commit = objects.objects[2 * i] orelse continue;
-        const blob = objects.objects[2 * i + 1] orelse continue;
-        if (!eql(commit.kind, "commit") or !eql(blob.kind, "blob")) continue;
-        const loaded = model.decode(a, format, blob.data) catch |err| switch (err) {
+        const loaded = store.decodeObjects(a, format, objects.objects[2 * i], objects.objects[2 * i + 1]) catch |err| switch (err) {
             error.InvalidManifest, error.UnsupportedManifestVersion => continue,
             else => return err,
         };
-        const work = loaded.value.work_branch.name.bytes;
-        if (eql(work[layout.branch_prefix.len..], name)) entry.state = loaded.value;
+        if (eql(loaded.value.work_branch.short(), name)) entry.state = loaded.value;
     }
     return .{ .entries = entries, ._arena = arena };
 }
