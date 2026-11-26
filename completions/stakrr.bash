@@ -13,15 +13,31 @@ _stakrr()
     local command=${COMP_WORDS[1]} words='' flag=$prev prefix='' candidate i stack='' first=2
     COMPREPLY=()
 
-    # A global --stack selects the stack and is skipped when finding the command.
-    if [[ $command == --stack ]]; then
-        stack=${COMP_WORDS[2]}
-        command=${COMP_WORDS[3]}
-        first=4
-        if (( COMP_CWORD == 2 )); then
-            words=$(_stakrr_complete stacks)
+    # A global --stack selects the stack and is skipped when finding the command:
+    # `--stack name`, `--stack=name`, or Bash's default split `--stack = name`.
+    local command_at=1
+    case $command in
+        --stack=*) stack=${command#--stack=}; command_at=2 ;;
+        --stack)
+            local stack_at=2
+            [[ ${COMP_WORDS[2]} == = ]] && stack_at=3
+            stack=${COMP_WORDS[stack_at]}
+            command_at=$((stack_at + 1))
+            ;;
+    esac
+    if (( command_at > 1 )); then
+        command=${COMP_WORDS[command_at]}
+        first=$((command_at + 1))
+        if (( COMP_CWORD < command_at )) && [[ $COMP_CWORD -gt 1 || $cur == --stack=* ]]; then
+            # completing the stack name itself, which selects nothing yet
+            case $cur in
+                --stack=*) prefix=--stack=; cur=${cur#--stack=} ;;
+                =) cur= ;;
+            esac
+            stack=
             command=
-        elif (( COMP_CWORD == 3 )); then
+            words=$(_stakrr_complete stacks)
+        elif (( COMP_CWORD == command_at )); then
             command=
             words='init cut status stacks reset version fix go up down restack continue abort log quit migrate help'
         fi
