@@ -105,9 +105,8 @@ pub fn resolve(git: *const Git) !layout.StackRefs {
     var idx: ?Index = null;
     defer if (idx) |*value| value.deinit();
     if (branch) |ref| {
-        const short = ref[layout.branch_prefix.len..];
         {
-            var refs = try layout.StackRefs.init(a, short);
+            var refs = try layout.StackRefs.forBranch(a, ref);
             errdefer refs.deinit(a);
             if (try hasStackRefs(git, &refs)) return refs;
             refs.deinit(a);
@@ -281,8 +280,10 @@ pub fn overview(parent: *const Git) !Overview {
     const summaries = try a.alloc(Summary, idx.entries.len);
     // Every stack's session and intent ref, then the sessions' phases, read together.
     const names = try a.alloc(types.RefName, 2 * idx.entries.len);
-    for (idx.entries, 0..) |*entry, i| {
+    const works = try a.alloc([]const u8, idx.entries.len);
+    for (idx.entries, works, 0..) |*entry, *work, i| {
         const refs = try layout.StackRefs.init(a, entry.name);
+        work.* = refs.work;
         names[2 * i] = try types.RefName.init(refs.session);
         names[2 * i + 1] = try types.RefName.init(refs.transaction);
     }
@@ -293,11 +294,10 @@ pub fn overview(parent: *const Git) !Overview {
         try sessions.append(a, .{ .name = names[2 * i], .oid = states[2 * i].direct });
     const phases = try readFiles(&git, sessions.items, "session.json");
     var next_session: usize = 0;
-    for (idx.entries, summaries, 0..) |*entry, *out, i| {
+    for (idx.entries, summaries, works, 0..) |*entry, *out, work, i| {
         const layers: []const model.Layer = if (entry.state) |state| state.layers else &.{};
         const layer_names = try a.alloc([]const u8, layers.len);
         for (layers, layer_names) |layer, *name| name.* = layer.branch.name.bytes;
-        const work = try std.fmt.allocPrint(a, layout.branch_prefix ++ "{s}", .{entry.name});
         var worktrees: std.ArrayList([]const u8) = .empty;
         for (checkouts) |checkout| {
             const checked = checkout.branch orelse continue;
