@@ -808,6 +808,7 @@ pub const Git = struct {
     /// Read several objects in one process; a missing object is null.
     /// Specs are object names such as `<oid>` or `<oid>:<path>`.
     pub fn readObjects(self: *const Git, specs: []const []const u8) !Blobs {
+        if (specs.len == 0) return .{ .raw = try self.allocator.alloc(u8, 0), .objects = try self.allocator.alloc(?Blobs.Object, 0) };
         var request: std.ArrayList(u8) = .empty;
         defer request.deinit(self.allocator);
         for (specs) |spec| {
