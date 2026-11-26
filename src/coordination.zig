@@ -37,7 +37,7 @@ pub fn acquireLock(git: *const Git, name: []const u8, mode: std.Io.File.Lock, ho
         try std.Io.Dir.cwd().createDirPath(git.io, parent);
     }
     const timeout = try lockTimeout(git);
-    const file = try std.Io.Dir.cwd().createFile(git.io, path, .{ .truncate = false });
+    const file = try std.Io.Dir.cwd().createFile(git.io, path, .{ .read = true, .truncate = false });
     errdefer file.close(git.io);
     const start = std.Io.Clock.awake.now(git.io);
     while (!try file.tryLock(git.io, mode)) {
