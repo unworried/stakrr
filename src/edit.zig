@@ -400,7 +400,7 @@ fn openWorkspace(git: *const Git, s: *const Session) !OpenRepo {
     const common = try git.commonDir();
     const actual_common = try w.commonDir();
     const expected_parent = try std.fs.path.join(git.allocator, &.{ common, "worktrees" });
-    if (!eql(common, actual_common) or !eql(std.fs.path.dirname(private) orelse "", expected_parent) or !eql(try w.path(&.{ "rev-parse", "--show-toplevel" }), s.workspace)) return error.WorkspaceChanged;
+    if (!eql(common, actual_common) or !eql(std.fs.path.dirname(private) orelse "", expected_parent) or !eql((try w.toplevel()) orelse "", s.workspace)) return error.WorkspaceChanged;
     const locked_path = try std.fs.path.join(git.allocator, &.{ private, "locked" });
     const marker = std.Io.Dir.cwd().readFileAlloc(git.io, locked_path, git.allocator, .limited(1024)) catch |err| blk: {
         if (err != error.FileNotFound or !s.cleanup_intent or s.workspace_owner == null) return error.WorkspaceChanged;
@@ -417,7 +417,7 @@ fn openOrigin(git: *const Git, s: *const Session) !OpenRepo {
     if (!eql(try owner(&repo.git), s.owner)) return error.WrongEditWorktree;
     const common = try git.commonDir();
     const origin_common = try repo.git.commonDir();
-    if (!eql(common, origin_common) or !eql(try repo.git.path(&.{ "rev-parse", "--show-toplevel" }), s.origin_path)) return error.WrongEditWorktree;
+    if (!eql(common, origin_common) or !eql((try repo.git.toplevel()) orelse "", s.origin_path)) return error.WrongEditWorktree;
     return repo;
 }
 fn createWorkspace(mutation: *const Mutation, loaded: *Loaded) !void {
