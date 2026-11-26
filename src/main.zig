@@ -367,6 +367,7 @@ fn userError(err: anyerror) ?[]const u8 {
         error.UnknownCommand => "unknown command (run 'stakrr help')",
         error.NotInitialized => "stack not initialized (run 'stakrr init --base <branch>')",
         error.AlreadyInitialized => "stack already initialized (run 'stakrr reset' to start over)",
+        error.InitStackMismatch => "init adopts the current branch; switch to the --stack branch first",
         error.BaseEqualsWork => "base and work branches must differ",
         error.ReservedBranchNamespace => "base or work branch blocks the layer prefix (pick another --prefix)",
         error.BaseNotFound => "base branch not found (it must be a local branch)",

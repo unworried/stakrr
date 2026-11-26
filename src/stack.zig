@@ -14,6 +14,7 @@ pub const Error = git_mod.Error || coordination.Error || registry.Error || error
     AlreadyInitialized,
     NotInitialized,
     BaseEqualsWork,
+    InitStackMismatch,
     ReservedBranchNamespace,
     BaseNotFound,
     BaseNotAncestor,

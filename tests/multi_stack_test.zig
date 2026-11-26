@@ -279,6 +279,18 @@ test "init refuses base or work branches that block the layer prefix" {
     try stack.initStackWith(&repo.git, .{ .base = "main", .prefix = "main-" });
 }
 
+test "init refuses a --stack other than the current branch" {
+    var repo = try Repo.init();
+    defer repo.deinit();
+    testing.allocator.free(try repo.initWork());
+    var selected = repo.git;
+    selected.stack = "feature";
+    try testing.expectError(error.InitStackMismatch, stack.initStack(&selected, "main"));
+    try repo.expectNoRef(stack_refs.manifest);
+    selected.stack = "work";
+    try stack.initStack(&selected, "main");
+}
+
 test "an empty prefix cuts bare names and invalid prefixes write nothing" {
     var repo = try Repo.init();
     defer repo.deinit();

@@ -107,7 +107,13 @@ pub fn begin(original: *const Git, kind: Kind) !Mutation {
         .init => blk: {
             const work = try git.currentBranchAlloc();
             defer git.allocator.free(work);
-            break :blk try layout.StackRefs.forBranch(git.allocator, work);
+            var refs = try layout.StackRefs.forBranch(git.allocator, work);
+            // init adopts the current branch; never drop an explicit selector
+            if (git.stack) |name| if (!std.mem.eql(u8, name, refs.name)) {
+                refs.deinit(git.allocator);
+                return error.InitStackMismatch;
+            };
+            break :blk refs;
         },
         else => try registry.resolve(&git),
     };
