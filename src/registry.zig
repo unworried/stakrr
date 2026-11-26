@@ -235,11 +235,12 @@ fn sessionOwner(parent: *const Git) !?[]u8 {
 
 /// v0.2 single-stack state that `stakrr migrate` must move first.
 pub fn hasLegacyState(git: *const Git) !bool {
-    const listed = try git.output(&.{ "for-each-ref", "--format=%(refname)", layout.legacy.state_ref, layout.legacy.session_ref });
+    const refs = [_][]const u8{ layout.legacy.state_ref, layout.legacy.session_ref, layout.legacy.oplog_ref };
+    const listed = try git.output(&.{ "for-each-ref", "--format=%(refname)", refs[0], refs[1], refs[2] });
     defer git.allocator.free(listed);
     var lines = std.mem.tokenizeScalar(u8, listed, '\n');
     while (lines.next()) |line| {
-        if (eql(line, layout.legacy.state_ref) or eql(line, layout.legacy.session_ref)) return true;
+        for (refs) |ref| if (eql(line, ref)) return true;
     }
     return false;
 }

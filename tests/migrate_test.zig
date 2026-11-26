@@ -134,6 +134,9 @@ test "migrate reports nothing to do and names the stack of an oplog-only state" 
     defer testing.allocator.free(oplog);
     try repo.exec(&.{ "update-ref", layout.legacy.oplog_ref, oplog });
     try repo.exec(&.{ "update-ref", "-d", stack_refs.oplog, oplog });
+    // the leftover log alone still asks for migrate before a new stack
+    try testing.expect(try stakrr.registry.hasLegacyState(&repo.git));
+    try testing.expectError(error.LegacyStateFound, stack.initStack(&repo.git, "main"));
     var result = try stakrr.migrate.migrate(&repo.git);
     defer result.deinit();
     try testing.expectEqualStrings("work", result.stack.?);
