@@ -238,9 +238,10 @@ fn statusJson(git: *const Git, out: Terminal, refs: *const stakrr.layout.StackRe
 fn complete(git: *const Git, out: Terminal, target: cli.Completion) !void {
     switch (target) {
         .stacks => {
-            var stacks = try registry.index(git);
-            defer stacks.deinit();
-            for (stacks.entries) |entry| try out.writer.print("{s}\n", .{entry.name});
+            // Names alone: no manifest needs decoding.
+            var listed = try git.listDirectRefs(stakrr.layout.stacks_prefix);
+            defer listed.deinit(git.allocator);
+            for (listed.refs) |ref| try out.writer.print("{s}\n", .{ref.name.bytes[stakrr.layout.stacks_prefix.len..]});
         },
         .cuts => {
             var refs = try registry.resolve(git);
