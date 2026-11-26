@@ -16,6 +16,7 @@ _stakrr()
     # A global --stack selects the stack and is skipped when finding the command:
     # `--stack name`, `--stack=name`, or Bash's default split `--stack = name`.
     local command_at=1
+    local commands='init cut status stacks reset version fix go up down restack continue abort log quit migrate help'
     case $command in
         --stack=*) stack=${command#--stack=}; command_at=2 ;;
         --stack)
@@ -39,14 +40,14 @@ _stakrr()
             words=$(_stakrr_complete stacks)
         elif (( COMP_CWORD == command_at )); then
             command=
-            words='init cut status stacks reset version fix go up down restack continue abort log quit migrate help'
+            words=$commands
         fi
     fi
 
     if [[ -n $words ]]; then
         :
     elif (( COMP_CWORD == 1 )); then
-        words='init cut status stacks reset version fix go up down restack continue abort log quit migrate help --help -h --version --stack'
+        words="$commands --help -h --version --stack"
     else
         # Handle both forms of --option=value, including Bash's default '=' split.
         case $cur in
