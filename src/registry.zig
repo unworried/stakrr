@@ -277,7 +277,7 @@ pub fn overview(parent: *const Git) !Overview {
     errdefer idx.deinit();
     const git = parent.withAllocator(idx._arena.allocator());
     const a = git.allocator;
-    const checkouts = try @import("coordination.zig").listCheckouts(&git);
+    const checkouts = (try @import("coordination.zig").listCheckouts(&git)).items;
     const summaries = try a.alloc(Summary, idx.entries.len);
     // Every stack's session and intent ref, then the sessions' phases, read together.
     const names = try a.alloc(types.RefName, 2 * idx.entries.len);
