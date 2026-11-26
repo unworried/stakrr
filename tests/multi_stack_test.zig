@@ -265,6 +265,20 @@ test "layer prefixes come from init or stakrr.prefix and are fixed per stack" {
     try repo.expectOutput(&.{ "symbolic-ref", "HEAD" }, "refs/heads/jack/ui");
 }
 
+test "init refuses base or work branches that block the layer prefix" {
+    var repo = try Repo.init();
+    defer repo.deinit();
+    testing.allocator.free(try repo.commit("base"));
+    try repo.exec(&.{ "switch", "-q", "-c", "stakrr" });
+    try testing.expectError(error.ReservedBranchNamespace, stack.initStack(&repo.git, "main"));
+    try repo.expectNoRef("refs/stakrr/stacks/stakrr");
+    try repo.exec(&.{ "switch", "-q", "-c", "work" });
+    try testing.expectError(error.ReservedBranchNamespace, stack.initStackWith(&repo.git, .{ .base = "main", .prefix = "main/" }));
+    try testing.expectError(error.ReservedBranchNamespace, stack.initStackWith(&repo.git, .{ .base = "main", .prefix = "work/nested/" }));
+    // a prefix without a slash, or a work branch inside the namespace, is fine
+    try stack.initStackWith(&repo.git, .{ .base = "main", .prefix = "main-" });
+}
+
 test "an empty prefix cuts bare names and invalid prefixes write nothing" {
     var repo = try Repo.init();
     defer repo.deinit();

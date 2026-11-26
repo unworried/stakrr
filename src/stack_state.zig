@@ -17,6 +17,8 @@ pub const StackState = struct {
         _ = types.BranchRef.init(self.work_branch.name.bytes) catch return error.InvalidManifest;
         if (conflict(self.base_branch.name.bytes, self.work_branch.name.bytes)) return error.InvalidManifest;
         if (!validPrefix(self.layer_prefix)) return error.InvalidManifest;
+        if (blocksLayerPrefix(self.layer_prefix, self.base_branch.name.bytes) or
+            blocksLayerPrefix(self.layer_prefix, self.work_branch.name.bytes)) return error.InvalidManifest;
         _ = types.Oid.init(format, self.anchor_oid.hex()) catch return error.InvalidManifest;
         for (self.layers, 0..) |layer, i| {
             _ = types.BranchRef.init(layer.branch.name.bytes) catch return error.InvalidManifest;
@@ -51,6 +53,16 @@ pub fn validPrefix(prefix: []const u8) bool {
     const bytes = std.fmt.bufPrint(&probe, layout.branch_prefix ++ "{s}x", .{prefix}) catch return false;
     _ = types.BranchRef.init(bytes) catch return false;
     return true;
+}
+
+/// Whether `branch` is a directory of a slash-ended `prefix` (`stakrr` for
+/// `stakrr/`, `a` for `a/b/`): such a ref blocks every layer branch. Branches
+/// inside the namespace, like `jack/feature` for `jack/`, coexist with layers.
+pub fn blocksLayerPrefix(prefix: []const u8, branch: []const u8) bool {
+    if (!std.mem.startsWith(u8, branch, layout.branch_prefix)) return false;
+    const short = branch[layout.branch_prefix.len..];
+    const dir = std.mem.trimEnd(u8, prefix, "/");
+    return dir.len > 0 and dir.len < prefix.len and (std.mem.eql(u8, short, dir) or pathPrefix(short, dir));
 }
 
 pub fn conflict(a: []const u8, b: []const u8) bool {

@@ -14,6 +14,7 @@ pub const Error = git_mod.Error || coordination.Error || registry.Error || error
     AlreadyInitialized,
     NotInitialized,
     BaseEqualsWork,
+    ReservedBranchNamespace,
     BaseNotFound,
     BaseNotAncestor,
     MergeCommitsUnsupported,
@@ -287,6 +288,7 @@ pub fn initStackWith(original: *const Git, options: InitOptions) !void {
     const base = if (std.mem.startsWith(u8, options.base, layout.branch_prefix)) try a.dupe(u8, options.base) else try std.fmt.allocPrint(a, layout.branch_prefix ++ "{s}", .{options.base});
     defer a.free(base);
     if (std.mem.eql(u8, base, work)) return error.BaseEqualsWork;
+    if (model.blocksLayerPrefix(prefix, base) or model.blocksLayerPrefix(prefix, work)) return error.ReservedBranchNamespace;
     const base_ref = try BranchRef.init(base);
     const work_ref = try BranchRef.init(work);
     {

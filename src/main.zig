@@ -368,6 +368,7 @@ fn userError(err: anyerror) ?[]const u8 {
         error.NotInitialized => "stack not initialized (run 'stakrr init --base <branch>')",
         error.AlreadyInitialized => "stack already initialized (run 'stakrr reset' to start over)",
         error.BaseEqualsWork => "base and work branches must differ",
+        error.ReservedBranchNamespace => "base or work branch blocks the layer prefix (pick another --prefix)",
         error.BaseNotFound => "base branch not found (it must be a local branch)",
         error.BaseNotAncestor => "base is not an ancestor of work",
         error.MergeCommitsUnsupported => "merge commits in the stack are unsupported",

@@ -116,7 +116,7 @@ Require an ordinary worktree, no stack on the current branch and no active
 session. The current branch must not belong to another stack, nor conflict with
 another stack's ref names. Take the layer prefix from `--prefix`, else
 `stakrr.prefix`, else `stakrr/`, and record it. Observe the current branch as work; accept a short or full local base
-branch. Require direct base/work refs, distinct names outside the layer namespace,
+branch. Require direct base/work refs, distinct names that do not block the layer prefix (no `stakrr` branch for `stakrr/`),
 base ancestry and linear history. Create an empty-layer manifest anchored at the
 observed base tip. Publish the state ref while verifying base and work tips.
 HEAD, index and files are untouched; dirty state is allowed. Internal metadata
