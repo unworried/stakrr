@@ -367,6 +367,10 @@ pub fn cutLayer(
         defer stacks.deinit();
         if (stacks.conflicting(new_ref, refs.name)) |_| return error.BranchInOtherStack;
     }
+    if (try registry.pendingConflict(git, new_ref, refs.name)) |owner| {
+        allocator.free(owner);
+        return error.BranchInOtherStack;
+    }
     try requireBranchFree(git, new_ref);
 
     const target = if (revision) |rev|

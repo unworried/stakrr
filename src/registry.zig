@@ -173,7 +173,18 @@ fn hasStackRefs(git: *const Git, refs: *const layout.StackRefs) !bool {
 
 /// The stack whose pending publication intent writes `branch`. Verify-only
 /// entries (an init's base, a cut's other layers) claim nothing.
-fn pendingOwner(parent: *const Git, branch: []const u8) !?[]u8 {
+fn pendingOwner(git: *const Git, branch: []const u8) !?[]u8 {
+    return pendingWriter(git, branch, null, .exact);
+}
+
+/// A stack other than `except` whose pending publication intent writes a ref
+/// that conflicts with `branch`: creating `branch` now would make that
+/// stack's recovery find an unexpected value.
+pub fn pendingConflict(git: *const Git, branch: []const u8, except: ?[]const u8) !?[]u8 {
+    return pendingWriter(git, branch, except, .conflict);
+}
+
+fn pendingWriter(parent: *const Git, branch: []const u8, except: ?[]const u8, match: enum { exact, conflict }) !?[]u8 {
     var arena: std.heap.ArenaAllocator = .init(parent.allocator);
     defer arena.deinit();
     const git = parent.withAllocator(arena.allocator());
@@ -182,10 +193,17 @@ fn pendingOwner(parent: *const Git, branch: []const u8) !?[]u8 {
     const blobs = try readFiles(&git, listed.refs, "transaction.json");
     for (listed.refs, blobs) |*ref, blob| {
         const raw = blob orelse continue;
+        const name = ref.name.bytes[layout.transactions_prefix.len..];
+        if (except) |skip| if (eql(name, skip)) continue;
         const Probe = struct { changes: []const struct { name: []const u8, old: ?[]const u8 = null, new: ?[]const u8 = null } };
         const parsed = std.json.parseFromSlice(Probe, a, raw, .{ .ignore_unknown_fields = true }) catch continue;
-        for (parsed.value.changes) |change| if (eql(change.name, branch) and !sameOid(change.old, change.new))
-            return try parent.allocator.dupe(u8, ref.name.bytes[layout.transactions_prefix.len..]);
+        for (parsed.value.changes) |change| {
+            const hit = switch (match) {
+                .exact => eql(change.name, branch),
+                .conflict => model.conflict(change.name, branch),
+            };
+            if (hit and !sameOid(change.old, change.new)) return try parent.allocator.dupe(u8, name);
+        }
     }
     return null;
 }

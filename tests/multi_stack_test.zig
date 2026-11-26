@@ -428,11 +428,14 @@ test "a detached HEAD in a repository without stacks resolves to no stack" {
 }
 
 /// A pending intent for stack `other` with one change to refs/heads/main.
-fn pendingIntent(repo: *const Repo, old: []const u8, new: []const u8) !void {
+/// A crafted intent of stack `other` that moves `branch` from `old` (null
+/// creates it) to `new`.
+fn pendingIntent(repo: *const Repo, branch: []const u8, old: ?[]const u8, new: []const u8) !void {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const git = repo.git.withAllocator(arena.allocator());
-    const json = try std.fmt.allocPrint(git.allocator, "{{\"changes\":[{{\"name\":\"refs/heads/main\",\"old\":\"{s}\",\"new\":\"{s}\"}}]}}", .{ old, new });
+    const old_json = if (old) |oid| try std.fmt.allocPrint(git.allocator, "\"{s}\"", .{oid}) else "null";
+    const json = try std.fmt.allocPrint(git.allocator, "{{\"changes\":[{{\"name\":\"{s}\",\"old\":{s},\"new\":\"{s}\"}}]}}", .{ branch, old_json, new });
     const tree = try git.writeTree(&.{.{ .name = "transaction.json", .oid = try git.writeBlob(json) }});
     try git.exec(&.{ "update-ref", "refs/stakrr/transactions/other", try git.commitTree(tree, &.{}, "intent") });
 }
@@ -448,17 +451,30 @@ test "a pending intent claims only the branches it writes" {
     try base.exec(&.{ "switch", "-q", "main" });
 
     // verify-only, as when a write only requires `main` to stay put
-    try pendingIntent(&repo, main, main);
+    try pendingIntent(&repo, "refs/heads/main", main, main);
     var verified = try registry.resolve(&base);
     defer verified.deinit(testing.allocator);
     try testing.expectEqualStrings("work", verified.name);
 
     const other = try repo.commit("elsewhere");
     defer testing.allocator.free(other);
-    try pendingIntent(&repo, main, other);
+    try pendingIntent(&repo, "refs/heads/main", main, other);
     var written = try registry.resolve(&base);
     defer written.deinit(testing.allocator);
     try testing.expectEqualStrings("other", written.name);
+}
+
+test "cut refuses a branch another stack's pending intent creates" {
+    var repo = try Repo.init();
+    defer repo.deinit();
+    try fixture.setup(&repo);
+    const main = (try repo.readRef("refs/heads/main")).?;
+    defer testing.allocator.free(main);
+    try pendingIntent(&repo, "refs/heads/stakrr/ui", null, main);
+    try testing.expectError(error.BranchInOtherStack, stack.cut(&repo.git, "ui", null));
+    // a conflicting path is refused too
+    try testing.expectError(error.BranchInOtherStack, stack.cut(&repo.git, "ui/more", null));
+    try repo.expectNoRef("refs/heads/stakrr/ui");
 }
 
 test "stacks reports symbolic session and intent refs instead of failing" {
