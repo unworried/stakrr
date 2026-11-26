@@ -49,12 +49,25 @@ pub const Index = struct {
     }
 
     /// Stacks built directly on `branch`.
-    pub fn basedOn(self: *const Index, branch: []const u8, out: *std.ArrayList(*const Entry), a: std.mem.Allocator) !void {
-        for (self.entries) |*entry| {
-            const state = entry.state orelse continue;
-            if (eql(state.base_branch.name.bytes, branch)) try out.append(a, entry);
-        }
+    pub fn basedOn(self: *const Index, branch: []const u8) BasedOn {
+        return .{ .entries = self.entries, .branch = branch };
     }
+
+    pub const BasedOn = struct {
+        entries: []const Entry,
+        branch: []const u8,
+        at: usize = 0,
+
+        pub fn next(self: *BasedOn) ?*const Entry {
+            while (self.at < self.entries.len) {
+                const entry = &self.entries[self.at];
+                self.at += 1;
+                const state = entry.state orelse continue;
+                if (eql(state.base_branch.name.bytes, self.branch)) return entry;
+            }
+            return null;
+        }
+    };
 };
 
 pub fn index(parent: *const Git) !Index {
@@ -118,11 +131,11 @@ pub fn resolve(git: *const Git) !layout.StackRefs {
             defer a.free(name);
             return layout.StackRefs.init(a, name);
         }
-        var based: std.ArrayList(*const Entry) = .empty;
-        defer based.deinit(a);
-        try idx.?.basedOn(ref, &based, a);
-        if (based.items.len == 1) return layout.StackRefs.init(a, based.items[0].name);
-        if (based.items.len > 1) return error.AmbiguousStack;
+        var based = idx.?.basedOn(ref);
+        if (based.next()) |entry| {
+            if (based.next() != null) return error.AmbiguousStack;
+            return layout.StackRefs.init(a, entry.name);
+        }
     }
     if (try sessionOwner(git)) |name| {
         defer a.free(name);

@@ -260,18 +260,17 @@ fn printCandidates(git: *const Git, io: std.Io) void {
     var stacks = registry.index(git) catch return;
     defer stacks.deinit();
     if (stacks.entries.len == 0) return;
-    var based: std.ArrayList(*const registry.Entry) = .empty;
-    defer based.deinit(git.allocator);
-    if (git.currentBranchAlloc() catch null) |head| {
-        defer git.allocator.free(head);
-        stacks.basedOn(head, &based, git.allocator) catch based.clearRetainingCapacity();
-    }
+    const head = git.currentBranchAlloc() catch null;
+    defer if (head) |ref| git.allocator.free(ref);
+    var based = stacks.basedOn(head orelse "");
+    var probe = based;
+    const several = probe.next() != null and probe.next() != null;
     var buf: [2048]u8 = undefined;
     var writer = std.Io.File.stderr().writer(io, &buf);
     const w = &writer.interface;
-    if (based.items.len > 1) {
+    if (several) {
         w.writeAll("stacks on this branch:\n") catch {};
-        for (based.items) |entry| w.print("  stakrr --stack {s} ...\n", .{entry.name}) catch {};
+        while (based.next()) |entry| w.print("  stakrr --stack {s} ...\n", .{entry.name}) catch {};
     } else {
         w.writeAll("stacks in this repository:\n") catch {};
         for (stacks.entries) |entry| w.print("  stakrr --stack {s} ...\n", .{entry.name}) catch {};

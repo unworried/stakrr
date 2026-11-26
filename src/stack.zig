@@ -478,20 +478,30 @@ pub fn reset(original: *const Git, options: ResetOptions) !ResetResult {
     var moves: std.ArrayList(operations.Move) = .empty;
     try updates.append(git.allocator, try git.deleteRef(refs.manifest, state));
     try rescue.append(git.allocator, state);
-    var stacks = try registry.index(git);
-    defer stacks.deinit();
+    // Only deleting layers needs to know which other stacks build on them.
+    var stacks: ?registry.Index = if (options.delete_layers) try registry.index(git) else null;
+    defer if (stacks) |*value| value.deinit();
+    const layers: []const model.Layer = if (decoded) |value| value.layers else &.{};
+    const names = try git.allocator.alloc(RefName, layers.len);
+    for (layers, names) |layer, *name| name.* = layer.branch.name;
+    const tips = try git.allocator.alloc(Git.RefState, layers.len);
+    try git.readRefStates(names, tips);
     var present: usize = 0;
-    if (decoded) |value| for (value.layers) |layer| {
-        const oid = (try git.readDirectRef(layer.branch.name)) orelse continue;
+    for (layers, tips) |layer, tip| {
+        const oid = switch (tip) {
+            .absent => continue,
+            .direct => |oid| oid,
+            // re-read alone, for the same diagnostics as before
+            .symbolic => (try git.readDirectRef(layer.branch.name)) orelse continue,
+        };
         present += 1;
         try rescue.append(git.allocator, try oid.dupeHex(git.allocator));
-        if (!options.delete_layers) continue;
-        var based: std.ArrayList(*const registry.Entry) = .empty;
-        try stacks.basedOn(layer.branch.name.bytes, &based, git.allocator);
-        for (based.items) |entry| if (!std.mem.eql(u8, entry.name, refs.name)) return error.LayerIsOtherBase;
+        const others = if (stacks) |*value| value else continue;
+        var based = others.basedOn(layer.branch.name.bytes);
+        while (based.next()) |entry| if (!std.mem.eql(u8, entry.name, refs.name)) return error.LayerIsOtherBase;
         try updates.append(git.allocator, (Git.ExpectedRef{ .name = layer.branch.name, .oid = oid }).delete());
         try moves.append(git.allocator, .{ .name = layer.branch.name.bytes, .before = try oid.dupeHex(git.allocator), .after = null });
-    };
+    }
     const old = try git.readDirectRefAlloc(try RefName.init(refs.oplog));
     const archive = try operations.create(git, .{ .kind = .reset, .before_manifest = state, .after_manifest = null, .moves = moves.items, .rescue = rescue.items, .previous = old }, null);
     try updates.append(git.allocator, try operations.update(git, refs.oplog, old, archive));
