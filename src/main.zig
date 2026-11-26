@@ -254,16 +254,28 @@ fn complete(git: *const Git, out: Terminal, target: cli.Completion) !void {
     }
 }
 
-/// After an ambiguous or missing stack, list the stacks `--stack` accepts.
+/// After an ambiguous or missing stack, list the stacks `--stack` accepts:
+/// those built on the current branch when several are, else every stack.
 fn printCandidates(git: *const Git, io: std.Io) void {
     var stacks = registry.index(git) catch return;
     defer stacks.deinit();
     if (stacks.entries.len == 0) return;
+    var based: std.ArrayList(*const registry.Entry) = .empty;
+    defer based.deinit(git.allocator);
+    if (git.currentBranchAlloc() catch null) |head| {
+        defer git.allocator.free(head);
+        stacks.basedOn(head, &based, git.allocator) catch based.clearRetainingCapacity();
+    }
     var buf: [2048]u8 = undefined;
     var writer = std.Io.File.stderr().writer(io, &buf);
     const w = &writer.interface;
-    w.writeAll("stacks in this repository:\n") catch {};
-    for (stacks.entries) |entry| w.print("  stakrr --stack {s} ...\n", .{entry.name}) catch {};
+    if (based.items.len > 1) {
+        w.writeAll("stacks on this branch:\n") catch {};
+        for (based.items) |entry| w.print("  stakrr --stack {s} ...\n", .{entry.name}) catch {};
+    } else {
+        w.writeAll("stacks in this repository:\n") catch {};
+        for (stacks.entries) |entry| w.print("  stakrr --stack {s} ...\n", .{entry.name}) catch {};
+    }
     w.flush() catch {};
 }
 

@@ -218,6 +218,29 @@ test "the stack resolves from layers, a lone base, workspaces, --stack and the f
     try expectLayers(&fallback, &.{ "refs/heads/stakrr/models", "refs/heads/stakrr/api" });
 }
 
+test "cli: an ambiguous stack lists only the stacks on the current branch" {
+    var repo = try Repo.init();
+    defer repo.deinit();
+    try fixture.setup(&repo);
+    const other = try secondStack(&repo, "jack/");
+    defer other.cwd.?.close(testing.io);
+    try repo.exec(&.{ "branch", "dev", "main" });
+    const third = try worktree(&repo, "third", "third");
+    defer third.cwd.?.close(testing.io);
+    try commit(&third, "third layer");
+    try stack.initStack(&third, "dev");
+    const plain = try worktree(&repo, "plain", "plain");
+    defer plain.cwd.?.close(testing.io);
+    try plain.exec(&.{ "switch", "-q", "main" });
+
+    const status = try cli.runAt(&repo, &.{"status"}, plain.cwd.?);
+    defer status.deinit();
+    try testing.expectEqual(@as(?u8, 1), status.code);
+    try testing.expect(std.mem.indexOf(u8, status.stderr, "stakrr --stack work ...") != null);
+    try testing.expect(std.mem.indexOf(u8, status.stderr, "stakrr --stack other ...") != null);
+    try testing.expect(std.mem.indexOf(u8, status.stderr, "--stack third") == null);
+}
+
 test "a replay workspace resolves to its session's stack" {
     var repo = try Repo.init();
     defer repo.deinit();
