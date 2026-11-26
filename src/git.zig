@@ -602,25 +602,27 @@ pub const Git = struct {
         self: *const Git,
         key: []const u8,
     ) !?[]u8 {
-        return self.configValue(&.{ "config", "--null", "--local", "--get-all", key });
+        return self.configValue(&.{ "config", "--null", "--local", "--get-all", key }, false);
     }
 
-    /// The value Git itself would use: worktree, local, global or system.
+    /// The value Git itself would use: the last one set across worktree,
+    /// local, global and system config, so a value may be overridden per
+    /// level. An explicitly empty value is returned as such.
     pub fn configGetEffective(
         self: *const Git,
         key: []const u8,
     ) !?[]u8 {
-        return self.configValue(&.{ "config", "--null", "--get-all", key });
+        return self.configValue(&.{ "config", "--null", "--get", key }, true);
     }
 
-    fn configValue(self: *const Git, args: []const []const u8) !?[]u8 {
+    fn configValue(self: *const Git, args: []const []const u8, allow_empty: bool) !?[]u8 {
         const value = (try self.query(args, 1)) orelse
             return null;
         errdefer self.allocator.free(value);
 
         // Preserve value boundaries: trimming newlines could hide a trailing
         // empty value or a newline embedded in a config value.
-        if (value.len <= 1 or value[value.len - 1] != 0 or
+        if (value.len < @as(usize, if (allow_empty) 1 else 2) or value[value.len - 1] != 0 or
             std.mem.indexOfAny(u8, value[0 .. value.len - 1], "\x00\r\n") != null)
             return error.InvalidGitConfig;
 

@@ -302,6 +302,26 @@ test "configGet rejects empty values" {
     );
 }
 
+test "configGetEffective takes the winning value and keeps empty values" {
+    var repo = try Repo.init();
+    defer repo.deinit();
+
+    // Several values stand in for a key set at more than one config level.
+    try repo.exec(&.{ "config", "--local", "--add", "test.value", "first" });
+    try repo.exec(&.{ "config", "--local", "--add", "test.value", "second" });
+    const winning = (try repo.git.configGetEffective("test.value")).?;
+    defer testing.allocator.free(winning);
+    try testing.expectEqualStrings("second", winning);
+
+    try repo.exec(&.{ "config", "--local", "--add", "test.value", "" });
+    const empty = (try repo.git.configGetEffective("test.value")).?;
+    defer testing.allocator.free(empty);
+    try testing.expectEqualStrings("", empty);
+
+    try repo.exec(&.{ "config", "--local", "--replace-all", "test.value", "line\nbreak" });
+    try testing.expectError(error.InvalidGitConfig, repo.git.configGetEffective("test.value"));
+}
+
 test "listDirectRefs returns empty when the prefix has no refs" {
     var repo = try Repo.init();
     defer repo.deinit();
