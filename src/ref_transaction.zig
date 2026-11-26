@@ -24,6 +24,23 @@ const Intent = struct {
 };
 const Loaded = struct { oid: Oid, intent: Intent, updates: []const RefUpdate };
 
+/// The refs a saved intent writes, read leniently for ownership checks:
+/// verify-only entries (an init's base, a cut's other layers) claim nothing,
+/// and an unreadable intent claims no refs. Names borrow the allocator `a`.
+pub fn writtenRefs(a: std.mem.Allocator, raw: []const u8) ![]const []const u8 {
+    const Probe = struct { changes: []const struct { name: []const u8, old: ?[]const u8 = null, new: ?[]const u8 = null } };
+    const parsed = std.json.parseFromSlice(Probe, a, raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return &.{},
+    };
+    var written: std.ArrayList([]const u8) = .empty;
+    for (parsed.value.changes) |change| {
+        const verify = if (change.old) |old| (if (change.new) |new| std.mem.eql(u8, old, new) else false) else change.new == null;
+        if (!verify) try written.append(a, change.name);
+    }
+    return written.toOwnedSlice(a);
+}
+
 pub fn transact(mutation: *const Mutation, options: types.PublishOptions) !void {
     var arena = std.heap.ArenaAllocator.init(mutation.repo().allocator);
     defer arena.deinit();

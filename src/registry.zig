@@ -194,14 +194,12 @@ fn pendingWriter(parent: *const Git, branch: []const u8, except: ?[]const u8, ma
         const raw = blob orelse continue;
         const name = ref.name.bytes[layout.transactions_prefix.len..];
         if (except) |skip| if (eql(name, skip)) continue;
-        const Probe = struct { changes: []const struct { name: []const u8, old: ?[]const u8 = null, new: ?[]const u8 = null } };
-        const parsed = std.json.parseFromSlice(Probe, a, raw, .{ .ignore_unknown_fields = true }) catch continue;
-        for (parsed.value.changes) |change| {
+        for (try @import("ref_transaction.zig").writtenRefs(a, raw)) |written| {
             const hit = switch (match) {
-                .exact => eql(change.name, branch),
-                .conflict => model.conflict(change.name, branch),
+                .exact => eql(written, branch),
+                .conflict => model.conflict(written, branch),
             };
-            if (hit and !sameOid(change.old, change.new)) return try parent.allocator.dupe(u8, name);
+            if (hit) return try parent.allocator.dupe(u8, name);
         }
     }
     return null;
@@ -336,11 +334,6 @@ fn sessionPhase(a: std.mem.Allocator, json: []const u8) []const u8 {
     const Probe = struct { phase: []const u8 };
     const parsed = std.json.parseFromSlice(Probe, a, json, .{ .ignore_unknown_fields = true }) catch return "invalid";
     return parsed.value.phase;
-}
-
-fn sameOid(a: ?[]const u8, b: ?[]const u8) bool {
-    if (a == null or b == null) return a == null and b == null;
-    return eql(a.?, b.?);
 }
 
 fn eql(a: []const u8, b: []const u8) bool {
