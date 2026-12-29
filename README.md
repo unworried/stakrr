@@ -37,7 +37,7 @@ grab a build from [releases](https://github.com/unworried/stakrr/releases),
 verify it and put it on your `PATH`:
 
 ```sh
-tag=v0.2.0             # choose a published tag from the releases page
+tag=v0.3.0             # choose a published tag from the releases page
 target=aarch64-macos   # x86_64-macos · aarch64-linux-musl · x86_64-linux-musl
 curl -fsSLO https://github.com/unworried/stakrr/releases/download/$tag/stakrr-$tag-$target.tar.gz
 curl -fsSLO https://github.com/unworried/stakrr/releases/download/$tag/SHA256SUMS
