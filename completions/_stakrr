@@ -1,9 +1,17 @@
 #compdef stakrr
 
+# Ask stakrr itself: cut names depend on the selected stack and its prefix.
 _stakrr_cuts() {
-  local -a cuts
-  cuts=("${(@f)$(git for-each-ref --format='%(refname:strip=3)' refs/heads/stakrr/ 2>/dev/null)}")
+  local -a cuts select
+  (( ${+opt_args[--stack]} )) && select=(--stack "${opt_args[--stack]}")
+  cuts=("${(@f)$(stakrr "${select[@]}" __complete cuts 2>/dev/null)}")
   _wanted cuts expl 'cut' compadd -a cuts
+}
+
+_stakrr_stacks() {
+  local -a stacks
+  stacks=("${(@f)$(stakrr __complete stacks 2>/dev/null)}")
+  _wanted stacks expl 'stack' compadd -a stacks
 }
 
 _stakrr_branches() {
@@ -23,9 +31,11 @@ local -A opt_args
 local -a commands
 
 commands=(
-  'init:Adopt the current branch as rolling work'
+  'init:Adopt the current branch as a stack'\''s rolling work'
   'cut:Cut the next layer'
   'status:Show the stack'
+  'stacks:List every stack in the repository'
+  'migrate:Move v0.2 single-stack state to its stack'
   'reset:Forget the stack'
   'version:Print the version'
   'fix:Fold staged changes into a cut'
@@ -44,6 +54,7 @@ _arguments -C \
   '(- *)--help[Show help]' \
   '(- *)-h[Show help]' \
   '(- *)--version[Print the version]' \
+  '--stack=[Act on this stack]:stack:_stakrr_stacks' \
   '1:command:->command' \
   '*::argument:->arguments' && return
 
@@ -54,7 +65,12 @@ case $state in
   arguments)
     case $words[1] in
       init)
-        _arguments '--base=[Base branch]:local branch:_stakrr_branches'
+        _arguments \
+          '--base=[Base branch]:local branch:_stakrr_branches' \
+          '--prefix=[Layer branch prefix]:prefix:'
+        ;;
+      status|stacks)
+        _arguments '--json[Print JSON]'
         ;;
       go)
         _arguments '1:cut:_stakrr_cuts'
