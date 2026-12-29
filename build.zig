@@ -41,12 +41,16 @@ pub fn build(b: *std.Build) void {
     // A top level step for running all tests. Each run step is independent,
     // so they execute in parallel.
     const test_step = b.step("test", "Run tests");
+    // Build every test binary without running it: a quick check per commit.
+    const compile_step = b.step("test-compile", "Compile tests without running them");
 
     const mod_tests = b.addTest(.{ .root_module = mod });
     test_step.dependOn(&b.addRunArtifact(mod_tests).step);
+    compile_step.dependOn(&mod_tests.step);
 
     const exe_tests = b.addTest(.{ .root_module = exe.root_module });
     test_step.dependOn(&b.addRunArtifact(exe_tests).step);
+    compile_step.dependOn(&exe_tests.step);
 
     // end-to-end tests drive the built binary
     const cli_options = b.addOptions();
@@ -92,5 +96,6 @@ pub fn build(b: *std.Build) void {
             }),
         });
         test_step.dependOn(&b.addRunArtifact(tests).step);
+        compile_step.dependOn(&tests.step);
     }
 }
