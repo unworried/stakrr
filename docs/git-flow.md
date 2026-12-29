@@ -1,27 +1,74 @@
 # Git command flows
 
-This is the local command contract. One stack belongs to a common repository,
-including its linked worktrees. Git remains the source of live branch tips and
-worktree occupancy; the manifest is the source of membership, order and recorded
+This is the local command contract. A common repository, including its linked
+worktrees, holds any number of stacks. Each stack is named by its work branch's
+short name. Git remains the source of live branch tips and worktree occupancy;
+each manifest is the source of its stack's membership, order and recorded
 boundaries.
 
 ## Storage and ownership
 
 | Location | Owner and meaning |
 | --- | --- |
-| `refs/stakrr/state` | Version 1 manifest commit; absence means uninitialized |
-| `stack.json` in that commit | Base branch, work branch, anchor OID, ordered `{branch, recorded_boundary_oid}` layers |
-| `refs/heads/stakrr/*` | User-visible layer branches; branch names are identity |
-| `refs/stakrr/edit` | Version 1 active execution progress, workspace and checkout intent |
-| `refs/stakrr/oplog` | Completed operation records and indefinitely retained history |
-| `refs/stakrr/transaction` | Version 1 temporary write-ahead publication intent |
-| `<git-common-dir>/stakrr.lock` | Shared advisory mutation lock; keep its inode |
+| `refs/stakrr/stacks/<work>` | Version 1 manifest commit; absence means uninitialized |
+| `stack.json` in that commit | Base branch, work branch, layer prefix, anchor OID, ordered `{branch, recorded_boundary_oid}` layers |
+| `refs/heads/<prefix><cut>` | User-visible layer branches; branch names are identity |
+| `refs/stakrr/sessions/<work>` | Version 1 active execution progress, workspace and checkout intent |
+| `refs/stakrr/oplogs/<work>` | Completed operation records and indefinitely retained history; survives `reset` |
+| `refs/stakrr/transactions/<work>` | Version 1 temporary write-ahead publication intent for one stack |
+| `refs/stakrr/transaction` | The same intent for repository-level writes (`migrate`) |
+| `<git-common-dir>/stakrr.lock` | Advisory lock, shared by stack mutations and exclusive for repository-level ones; keep its inode |
+| `<git-common-dir>/stakrr-locks/<sha256(work)>.lock` | Exclusive per-stack lock; holds the last holder's pid, stack and git dir |
 | `<git-common-dir>/stakrr-workspaces/<session-id>` | Dedicated detached replay workspace |
 
 The manifest commit directly parents its anchor and recorded boundaries,
 deduplicated in that order. OIDs written in JSON do not provide reachability.
 Completed records and checkpoints also parent the commits they retain. See
 [Git garbage collection](https://git-scm.com/docs/git-gc).
+
+A manifest without `layer_prefix` (v0.2) decodes as `stakrr/`. A manifest or
+session must describe the stack its ref is named after.
+
+## Stacks and ownership
+
+Membership comes from manifests only; no namespace is swept. A branch is the work
+branch or a layer of at most one stack, and branches named in another stack's
+pending intent count as that stack's. Bases may be shared. A corrupt manifest
+claims only its own name, so other stacks remain usable. `cut` requires the new
+branch to be absent and free of directory/file conflicts with every branch.
+`reset --delete-layers` deletes only listed layers and refuses one that is another
+stack's base. Restack requires its origin to be a branch of the stack.
+
+Commands resolve their stack read-only, before locking:
+
+1. `--stack <work>`;
+2. HEAD's branch: a stack's work branch, then a layer of one stack, then a branch
+   named in a pending intent, then the base of exactly one stack
+   (`AmbiguousStack` lists the candidates when several share it);
+3. the replay workspace or origin checkout of exactly one pending session;
+4. `STAKRR_STACK`;
+5. the repository's only stack, otherwise `LegacyStateFound` when v0.2 refs exist,
+   otherwise `NoStack`.
+
+Stack mutations take the repository lock shared, then the stack's lock exclusive;
+a lock is never upgraded while held. Pending repository-level intent is recovered
+under the exclusive repository lock first. Held locks are polled until
+`stakrr.lockTimeout` milliseconds (default 10000; 0 fails at once). Ref updates
+set `core.packedRefsTimeout=10000` because parallel deletes contend for
+`packed-refs.lock`.
+
+## migrate
+
+Under the exclusive repository lock, recover any pending v0.2 intent, then move
+`refs/stakrr/{state,edit,oplog}` to the per-stack refs of the manifest's work
+branch in one guarded transaction. `--stack` names the stack when only an
+operation log or a corrupt manifest remains. An active session moves in place and
+continues. No operation record is appended and every object stays reachable.
+v0.1 refs (`refs/stakrr/{anchor,tip,layers/*,recovery/*}`) are reported with
+cleanup commands and never deleted. A second run reports nothing to migrate.
+
+`stacks` and the hidden `__complete` read every manifest with one
+`cat-file --batch`, take no lock, run no recovery and walk no history.
 
 ## Shared safety rules
 
@@ -54,21 +101,22 @@ syntax, reserved base/work namespaces, distinct base/work names, unique layer na
 ref directory conflicts and repository-format nonzero OIDs. Encoding has fixed field
 order and preserves the declared layer order. Decoding owns its lifetime.
 
-Observation loads the manifest identity, reads branches independently, lists the
-reserved namespace to find unexpected refs, and reads linear anchor..work history
-once. Recorded boundaries must occur in strictly increasing declared order. Counts
+Observation loads the manifest identity, reads branches independently and reads
+linear anchor..work history once. Recorded boundaries must occur in strictly increasing declared order. Counts
 are differences in those depths; no live-history sort defines layer order.
 
-Missing/symbolic branches, unexpected refs, missing ancestry, merges, unsupported
-or malformed manifests and pending publication remain diagnosable. Mutations
-require a strict view and add their own stale/checkout/cleanliness rules. Extra
-namespace refs are reported and never adopted.
+Missing/symbolic branches, missing ancestry, merges, unsupported or malformed
+manifests and pending publication remain diagnosable. Mutations require a strict
+view and add their own stale/checkout/cleanliness rules. Branches under the layer
+prefix that the manifest does not list are ordinary branches.
 
 ## init
 
-Require an ordinary worktree and no stack or active session. Reserve the layer
-namespace. Observe the current branch as work; accept a short or full local base
-branch. Require direct base/work refs, distinct names outside the layer namespace,
+Require an ordinary worktree, no stack on the current branch and no active
+session. The current branch must not belong to another stack, nor conflict with
+another stack's ref names. Take the layer prefix from `--prefix`, else
+`stakrr.prefix`, else `stakrr/`, and record it. Observe the current branch as work; accept a short or full local base
+branch. Require direct base/work refs, distinct names that do not block the layer prefix (no `stakrr` branch for `stakrr/`),
 base ancestry and linear history. Create an empty-layer manifest anchored at the
 observed base tip. Publish the state ref while verifying base and work tips.
 HEAD, index and files are untouched; dirty state is allowed. Internal metadata
@@ -179,11 +227,13 @@ requiring preservation-first reset.
 
 Allow corrupt state, but refuse active progress.
 Discover layer refs only to preserve or explicitly delete them. Archive previous
-state and layer objects before removing their last roots. Delete `refs/stakrr/state`;
-absence is the uninitialized state. Keep branches by default; `--delete-layers`
-requires no layer checkout in any worktree. Publish archive, deletion and optional
+state and layer objects before removing their last roots. Delete the stack's
+manifest; absence is the uninitialized state. The oplog stays, and a re-init
+continues its chain. Keep branches by default; `--delete-layers` deletes only
+listed layers and requires none to be checked out in any worktree or to be another
+stack's base. Publish archive, deletion and optional
 branch deletions through compare-and-swap. Preserve HEAD, index and files. Kept
-layer names must be renamed outside `stakrr/*` or removed before another init.
+layers become ordinary branches; cutting the same names again needs them removed.
 History is retained indefinitely.
 
 ## log and undo

@@ -10,6 +10,8 @@ const Git = git_mod.Git;
 const stack = @import("stack.zig");
 const coordination = @import("coordination.zig");
 const layout = @import("layout.zig");
+const registry = @import("registry.zig");
+const journal = @import("ref_transaction.zig");
 
 /// Domain errors raised by edit operations, including shared Git and guards.
 /// Every member has a user-facing message in main.zig.
@@ -53,6 +55,8 @@ const Context = struct {
 /// Owned read-only view. Branch names and metadata remain valid until deinit.
 /// Active sessions intentionally need not form a linear published stack.
 pub const Status = struct {
+    /// the stack's name: its work branch's short name
+    stack: []const u8,
     active: usize,
     phase: checkpoint.PhaseTag,
     origin: []const u8,
@@ -92,7 +96,7 @@ pub fn runWithRecovery(original_git: *const Git, request: Request) !bool {
     defer mutation.deinit();
     const git = mutation.repo();
     if (mutation.recovered and request != .restack and
-        try git.readDirectRefAlloc(try RefName.init(layout.session_ref)) == null) return true;
+        try git.readDirectRefAlloc(try RefName.init(mutation.stackRefs().session)) == null) return true;
     try runLocked(&mutation, request);
     return false;
 }
@@ -100,7 +104,8 @@ pub fn runWithRecovery(original_git: *const Git, request: Request) !bool {
 fn runLocked(mutation: *Mutation, request: Request) !void {
     const git = mutation.repo();
     if (request == .quit) return quitSession(mutation);
-    var loaded = (try checkpoint.load(git)) orelse {
+    const refs = mutation.stackRefs();
+    var loaded = (try checkpoint.load(git, refs)) orelse {
         if (request != .restack) return error.NoEditSession;
         var fresh = try begin(mutation);
         return advance(mutation, &fresh);
@@ -110,7 +115,7 @@ fn runLocked(mutation: *Mutation, request: Request) !void {
     var origin_repo = try openOrigin(git, s);
     defer origin_repo.close();
     mutation.git = origin_repo.git;
-    try checkRefs(mutation.repo(), s);
+    try checkRefs(mutation.repo(), refs, s);
     switch (request) {
         // a pending session must be finished or abandoned first
         .restack => return error.EditInProgress,
@@ -127,8 +132,9 @@ pub fn readStatus(original_git: *const Git) !?Status {
     const git = &context.git;
     try git.ensureWorkTree();
     context.git.object_format = try git.objectFormat();
-    try git.requireNoPendingTransaction();
-    const loaded = (try checkpoint.load(git)) orelse {
+    const refs = try registry.resolve(git);
+    try requirePublished(git, &refs);
+    const loaded = (try checkpoint.load(git, &refs)) orelse {
         context.deinit();
         return null;
     };
@@ -145,6 +151,7 @@ pub fn readStatus(original_git: *const Git) !?Status {
         stopped = .{ .oid = oid, .subject = try git.output(&.{ "log", "--no-walk", "--format=%s", oid }) };
     }
     return .{
+        .stack = refs.name,
         .active = s.active,
         .phase = std.meta.activeTag(s.phase),
         .origin = s.origin,
@@ -189,8 +196,9 @@ pub fn readLog(original_git: *const Git) !Log {
     const git = &context.git;
     try git.ensureWorkTree();
     context.git.object_format = try git.objectFormat();
-    try git.requireNoPendingTransaction();
-    var cursor: ?[]const u8 = (try git.readDirectRefAlloc(try RefName.init(layout.session_ref))) orelse try git.readDirectRefAlloc(try RefName.init(layout.oplog_ref));
+    const refs = try registry.resolve(git);
+    try requirePublished(git, &refs);
+    var cursor: ?[]const u8 = (try git.readDirectRefAlloc(try RefName.init(refs.session))) orelse try git.readDirectRefAlloc(try RefName.init(refs.oplog));
     var steps: std.ArrayList(Log.Step) = .empty;
     var carried: ??Loaded = null;
     while (cursor) |oid| {
@@ -272,7 +280,8 @@ pub fn findDrift(original_git: *const Git) !?Drift {
     errdefer context.deinit();
     const git = &context.git;
     context.git.object_format = try git.objectFormat();
-    const found = drift(git) catch |err| switch (err) {
+    const refs = try registry.resolve(git);
+    const found = drift(git, &refs) catch |err| switch (err) {
         error.InvalidEditSession => null,
         else => return err,
     };
@@ -283,9 +292,15 @@ pub fn findDrift(original_git: *const Git) !?Drift {
     return .{ .name = m.name, .expected = m.expected, .actual = m.actual, ._arena = context.arena };
 }
 
-fn drift(git: *const Git) !?Mismatch {
-    const loaded = (try checkpoint.load(git)) orelse return null;
-    return (try refDrift(git, &loaded.session)) orelse try headDrift(git, &loaded.session);
+fn drift(git: *const Git, refs: *const layout.StackRefs) !?Mismatch {
+    const loaded = (try checkpoint.load(git, refs)) orelse return null;
+    return (try refDrift(git, refs, &loaded.session)) orelse try headDrift(git, &loaded.session);
+}
+
+/// Read-only commands report, never recover, an interrupted publication.
+fn requirePublished(git: *const Git, refs: *const layout.StackRefs) !void {
+    try journal.requirePublished(git, layout.transaction_ref);
+    try journal.requirePublished(git, refs.transaction);
 }
 
 /// Persist workspace intent and immutable observations before creating anything.
@@ -293,7 +308,8 @@ fn begin(mutation: *const Mutation) !Loaded {
     const git = mutation.repo();
     const a = git.allocator;
     try coordination.requireQuiescent(git);
-    var snapshot = try stack.inspect(git);
+    const refs = mutation.stackRefs();
+    var snapshot = try stack.inspectStack(git, refs);
     defer snapshot.deinit();
     var stale: ?usize = null;
     for (snapshot.layers, 0..) |layer, i| if (layer.stale()) {
@@ -320,7 +336,7 @@ fn begin(mutation: *const Mutation) !Loaded {
     moved[active] = edited;
     plan.map(moved, plan.boundaries[active], edited);
     for (nodes, moved) |*node, oid| node.pending_oid = oid;
-    const old = try git.readDirectRefAlloc(try RefName.init(layout.oplog_ref));
+    const old = try git.readDirectRefAlloc(try RefName.init(refs.oplog));
     const id = try git.writeBlob(try std.fmt.allocPrint(a, "{s}\n{s}\n{s}\n{s}", .{ snapshot.manifest_oid, edited, origin_oid, old orelse "" }));
     const common = try git.path(&.{ "rev-parse", "--path-format=absolute", "--git-common-dir" });
     var s: Session = .{
@@ -340,7 +356,7 @@ fn begin(mutation: *const Mutation) !Loaded {
         .phase = .{ .detaching = .{ .plan_oid = try git.writeBlob(try std.mem.join(a, "\n", plan.commits)), .plan_len = plan.commits.len, .before = edited } },
     };
     try available(git, &s);
-    const checks = try expectedChecks(git, &s);
+    const checks = try expectedChecks(git, refs, &s);
     return .{ .oid = try save(mutation, &s, null, checks, &.{}), .session = s, .plan = plan.commits };
 }
 fn advance(mutation: *const Mutation, loaded: *Loaded) !void {
@@ -505,7 +521,7 @@ fn publishResults(mutation: *const Mutation, loaded: *Loaded) !void {
     defer workspace.close();
     try coordination.requireQuiescent(&workspace.git);
     if (!eql(try workspace.git.resolveCommitAlloc("HEAD"), s.phase.publishing.before)) return error.EditStateChanged;
-    try checkRefs(git, s);
+    try checkRefs(git, mutation.stackRefs(), s);
     try prepareCheckout(mutation, loaded);
     const expected = try git.allocator.alloc([]const u8, s.nodes.len);
     const moved = try git.allocator.alloc([]const u8, s.nodes.len);
@@ -513,7 +529,7 @@ fn publishResults(mutation: *const Mutation, loaded: *Loaded) !void {
         from.* = s.expectedOid(i);
         to.* = node.pending_oid;
     }
-    const publication = try replay_mod.publication(git, s.state, s.manifest, expected, moved);
+    const publication = try replay_mod.publication(git, mutation.stackRefs().manifest, s.state, s.manifest, expected, moved);
     s.manifest = publication.manifest;
     for (s.nodes) |*node| node.published_oid = node.pending_oid;
     s.phase = .switching;
@@ -525,7 +541,7 @@ fn switchDestination(mutation: *const Mutation, loaded: *Loaded) !void {
     var origin = try openOrigin(git, s);
     defer origin.close();
     try coordination.requireQuiescent(&origin.git);
-    try checkRefs(git, s);
+    try checkRefs(git, mutation.stackRefs(), s);
     try available(git, s);
     const branch = try origin.git.head();
     if (branch) |ref| {
@@ -601,11 +617,11 @@ fn abortSession(mutation: *const Mutation, loaded: *Loaded) !void {
         loaded.oid = try save(mutation, s, loaded.oid, &.{}, &.{rescue});
     }
     if (picking != null) try workspace.?.git.exec(&.{ "cherry-pick", "--quit" });
-    try checkRefs(git, s);
+    try checkRefs(git, mutation.stackRefs(), s);
     try prepareCheckout(mutation, loaded);
     const original = try git.allocator.alloc([]const u8, s.nodes.len);
     for (s.nodes, original) |node, *oid| oid.* = node.original_oid;
-    const publication = try replay_mod.publication(git, s.state, s.manifest, s.abort_expected.?, original);
+    const publication = try replay_mod.publication(git, mutation.stackRefs().manifest, s.state, s.manifest, s.abort_expected.?, original);
     s.manifest = publication.manifest;
     for (s.nodes) |*node| {
         node.published_oid = node.original_oid;
@@ -625,15 +641,17 @@ fn finish(mutation: *const Mutation, loaded: *Loaded, kind: @FieldType(operation
         if (!eql(from, node.published_oid)) try moves.append(a, .{ .name = node.ref_name, .before = from, .after = node.published_oid });
     }
     const record = try operations.create(git, .{ .kind = kind, .before_manifest = s.before_manifest, .after_manifest = s.manifest, .moves = moves.items, .rescue = &.{ s.edited_oid, s.workNode().original_oid }, .previous = loaded.oid }, loaded.oid);
+    const refs = mutation.stackRefs();
     var updates: std.ArrayList(Git.RefUpdate) = .empty;
-    try updates.appendSlice(a, try expectedChecks(git, s));
-    try updates.appendSlice(a, &.{ try git.deleteRef(layout.session_ref, loaded.oid), try operations.update(git, s.oplog_parent, record) });
+    try updates.appendSlice(a, try expectedChecks(git, refs, s));
+    try updates.appendSlice(a, &.{ try git.deleteRef(refs.session, loaded.oid), try operations.update(git, refs.oplog, s.oplog_parent, record) });
     try mutation.publish(.{ .message = operations.label(.{ .kind = kind, .before_manifest = null, .after_manifest = null, .moves = &.{}, .rescue = &.{}, .previous = null }), .updates = updates.items });
 }
 fn quitSession(mutation: *const Mutation) !void {
     const git = mutation.repo();
     const a = git.allocator;
-    const oid = (try git.readDirectRefAlloc(try RefName.init(layout.session_ref))) orelse return error.NoEditSession;
+    const refs = mutation.stackRefs();
+    const oid = (try git.readDirectRefAlloc(try RefName.init(refs.session))) orelse return error.NoEditSession;
     const loaded = checkpoint.loadMetadata(git, oid) catch |err| switch (err) {
         error.InvalidEditSession => null,
         else => return err,
@@ -662,13 +680,14 @@ fn quitSession(mutation: *const Mutation) !void {
             try rescue.append(a, try workspace.git.resolveCommitAlloc("HEAD"));
         }
     }
-    const old = try git.readDirectRefAlloc(try RefName.init(layout.oplog_ref));
+    const old = try git.readDirectRefAlloc(try RefName.init(refs.oplog));
     const record = try operations.create(git, .{ .kind = .quit, .before_manifest = before, .after_manifest = after, .moves = &.{}, .rescue = rescue.items, .previous = if (loaded != null) oid else old }, oid);
-    try mutation.publish(.{ .message = "stakrr: quit edit", .updates = &.{ try operations.update(git, old, record), try git.deleteRef(layout.session_ref, oid) } });
+    try mutation.publish(.{ .message = "stakrr: quit edit", .updates = &.{ try operations.update(git, refs.oplog, old, record), try git.deleteRef(refs.session, oid) } });
 }
 fn save(mutation: *const Mutation, s: *const Session, old: ?[]const u8, changes: []const Git.RefUpdate, retain: []const []const u8) ![]const u8 {
     const git = mutation.repo();
     const a = git.allocator;
+    const refs = mutation.stackRefs();
     const label = try std.fmt.allocPrint(a, "stakrr: checkpoint {s}", .{@tagName(s.phase)});
     const oid = try checkpoint.create(git, s, old, retain, label);
     var updates: std.ArrayList(Git.RefUpdate) = .empty;
@@ -679,11 +698,11 @@ fn save(mutation: *const Mutation, s: *const Session, old: ?[]const u8, changes:
     };
     if (!has_origin) try updates.append(a, try git.verifyRef(s.origin, s.origin_oid));
     var has_state = false;
-    for (changes) |change| if (eql(change.name().bytes, layout.state_ref)) {
+    for (changes) |change| if (eql(change.name().bytes, refs.manifest)) {
         has_state = true;
     };
-    if (!has_state) try updates.append(a, try git.verifyRef(layout.state_ref, s.manifest));
-    try updates.append(a, if (old) |previous| try git.updateRef(layout.session_ref, previous, oid) else try git.createRef(layout.session_ref, oid));
+    if (!has_state) try updates.append(a, try git.verifyRef(refs.manifest, s.manifest));
+    try updates.append(a, if (old) |previous| try git.updateRef(refs.session, previous, oid) else try git.createRef(refs.session, oid));
     try mutation.publish(.{ .message = label, .updates = updates.items });
     return oid;
 }
@@ -708,14 +727,14 @@ fn available(git: *const Git, s: *const Session) !void {
     refs[s.nodes.len] = s.origin;
     try coordination.requireAvailable(&origin.git, refs);
 }
-fn expectedChecks(git: *const Git, s: *const Session) ![]const Git.RefUpdate {
+fn expectedChecks(git: *const Git, refs: *const layout.StackRefs, s: *const Session) ![]const Git.RefUpdate {
     const checks = try git.allocator.alloc(Git.RefUpdate, s.nodes.len + 1);
     for (s.nodes, checks[0..s.nodes.len], 0..) |node, *check, i| check.* = try git.verifyRef(node.ref_name, s.expectedOid(i));
-    checks[s.nodes.len] = try git.verifyRef(layout.state_ref, s.manifest);
+    checks[s.nodes.len] = try git.verifyRef(refs.manifest, s.manifest);
     return checks;
 }
-fn checkRefs(git: *const Git, s: *const Session) !void {
-    if (try refDrift(git, s) != null) return error.EditStateChanged;
+fn checkRefs(git: *const Git, refs: *const layout.StackRefs, s: *const Session) !void {
+    if (try refDrift(git, refs, s) != null) return error.EditStateChanged;
 }
 const Mismatch = struct {
     name: []const u8,
@@ -726,23 +745,16 @@ const Mismatch = struct {
         return .{ .name = name, .expected = expected, .actual = actual };
     }
 };
-fn refDrift(git: *const Git, s: *const Session) !?Mismatch {
-    if (Mismatch.of(layout.state_ref, s.manifest, try git.readDirectRefAlloc(try RefName.init(layout.state_ref)))) |m| return m;
+/// Only the session's own stack counts: other stacks share branch prefixes
+/// and change independently.
+fn refDrift(git: *const Git, refs: *const layout.StackRefs, s: *const Session) !?Mismatch {
+    if (Mismatch.of(refs.manifest, s.manifest, try git.readDirectRefAlloc(try RefName.init(refs.manifest)))) |m| return m;
     var known_origin = false;
     for (s.nodes) |node| if (eql(node.ref_name, s.origin)) {
         known_origin = true;
     };
     if (!known_origin) if (Mismatch.of(s.origin, s.origin_oid, try git.readDirectRefAlloc(try RefName.init(s.origin)))) |m| return m;
     for (s.nodes, 0..) |node, i| if (Mismatch.of(node.ref_name, s.expectedOid(i), try git.readDirectRefAlloc(try RefName.init(node.ref_name)))) |m| return m;
-    const listed = try git.listDirectRefs(layout.layer_prefix);
-    for (listed.refs) |ref| {
-        var known = false;
-        for (s.nodes) |node| if (eql(node.ref_name, ref.name.bytes)) {
-            known = true;
-            break;
-        };
-        if (!known) return .{ .name = ref.name.bytes, .expected = null, .actual = try ref.oid.dupeHex(git.allocator) };
-    }
     return null;
 }
 fn headDrift(git: *const Git, s: *const Session) !?Mismatch {

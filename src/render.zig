@@ -14,7 +14,7 @@ pub fn plural(n: usize, one: []const u8, many: []const u8) []const u8 {
 }
 
 const help_commands = [_]struct { name: []const u8, args: []const u8, about: []const u8 }{
-    .{ .name = "init", .args = "--base <branch>", .about = "adopt current branch as rolling work" },
+    .{ .name = "init", .args = "--base <branch> [--prefix <p>]", .about = "adopt current branch as a stack's rolling work" },
     .{ .name = "status", .args = "", .about = "display layers and unstacked commits" },
     .{ .name = "log", .args = "", .about = "show edit history and rescue commits" },
     .{ .name = "cut", .args = "<name> [--at <rev>]", .about = "create the next layer" },
@@ -31,8 +31,16 @@ const help_commands = [_]struct { name: []const u8, args: []const u8, about: []c
     },
     .{ .name = "up", .args = "", .about = "switch toward rolling work" },
     .{ .name = "down", .args = "", .about = "switch toward the base" },
+    .{ .name = "migrate", .args = "", .about = "move v0.2 single-stack state to its stack" },
     .{ .name = "version", .args = "", .about = "print the stakrr version" },
     .{ .name = "help", .args = "", .about = "show this message" },
+};
+
+/// Descriptions start in one column, past the widest command and its arguments.
+const help_column = blk: {
+    var widest: usize = 0;
+    for (help_commands) |cmd| widest = @max(widest, cmd.name.len + 1 + cmd.args.len);
+    break :blk widest + 2;
 };
 
 pub fn printHelp(out: Terminal) !void {
@@ -42,17 +50,21 @@ pub fn printHelp(out: Terminal) !void {
     try w.writeAll("downstack from a rolling branch\n\n");
 
     try term.styled(out, .dim, "usage:", .{});
-    try w.writeAll(" stakrr <command> [options]\n\n");
+    try w.writeAll(" stakrr [--stack <name>] <command> [options]\n\n");
 
     for (help_commands) |cmd| {
         const width = cmd.name.len + @as(usize, if (cmd.args.len != 0) 1 else 0) + cmd.args.len;
         try w.writeAll("  ");
         try term.styled(out, .accent, "{s}", .{cmd.name});
         if (cmd.args.len != 0) try w.print(" {s}", .{cmd.args});
-        try w.splatByteAll(' ', @max(30, width + 2) - width);
+        try w.splatByteAll(' ', help_column - width);
         try term.styled(out, .dim, "{s}", .{cmd.about});
         try w.writeByte('\n');
     }
+    try w.writeByte('\n');
+    try term.styled(out, .dim, "--stack <name>  act on that stack (its work branch); otherwise the stack is\n" ++
+        "                found from the current branch or replay workspace, then STAKRR_STACK", .{});
+    try w.writeByte('\n');
 }
 
 /// The stack as an active edit session sees it, with the pending transition.
@@ -212,7 +224,6 @@ pub fn printStatus(out: Terminal, view: stack.StackObservation, current: ?[]cons
         .invalid_ancestry => "anchor is not an ancestor of work",
         .merge_history => "merge commits in stack history",
         .invalid_boundary => "recorded boundary is outside declared linear order",
-        .unexpected_layer => "unexpected branch in reserved namespace",
         .pending_publication => "ref publication pending; run stakrr continue",
         .invalid_manifest => "invalid manifest; inspect before resetting",
         .unsupported_manifest => "unsupported manifest version",

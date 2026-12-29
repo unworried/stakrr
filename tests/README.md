@@ -31,6 +31,8 @@ integration suites there so both optimization modes exercise them.
   HEAD, staged entries, tracked diffs and status. Use it around refused or
   read-only commands. It requires a committed, attached HEAD; check dangling
   aliases and untracked/ignored file contents explicitly too.
+- `support/stack_refs.zig` names the fixture stack's refs (`work`) so tests
+  never spell per-stack ref paths by hand.
 - `support/git_fault.sh` injects checkpoint deaths, partial publication,
   transport errors and ref races. Install it through `installFaultShim` and run
   the CLI or ref driver in a child so executable lookup sees the shim's PATH.
@@ -58,6 +60,12 @@ CLI output and exit codes as well as refs and file bytes:
 - Interrupt a checkpoint and partial ref publication, inspect status without
   repairing it, then continue and confirm the session/transaction refs clear.
 - Reset with layer deletion and reinitialize. Run `git fsck --no-reflogs`.
+- Run `WORKTREES=1 bash scripts/mktemprepo.sh` for a bare repository with
+  worktrees `main`, `a` and `b`. Create a stack in `a` and `b` with
+  `stakrr.prefix=jack/`; check that the same cut name is refused across stacks,
+  that a conflicted restack in `a` leaves `b` usable, that `stacks --json` lists
+  both, and that `status` from `main` reports the ambiguous base.
+- Migrate a repository holding v0.2 refs and confirm a second run is a no-op.
 
 Repeat with SHA-1 and SHA-256 repositories, Debug and ReleaseSafe binaries, and
 normal, separate-directory, linked and bare-linked worktrees. Keep manual

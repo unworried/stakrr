@@ -108,9 +108,12 @@ pub fn encode(a: std.mem.Allocator, s: *const Session) ![]u8 {
         .progress = s.replay(),
     }, .{});
 }
-pub fn load(git: *const Git) !?Loaded {
-    const oid = (try git.readDirectRefAlloc(try types.RefName.init(layout.session_ref))) orelse return null;
-    return try loadAt(git, oid);
+/// The stack's active session; a session stored under another stack's name is invalid.
+pub fn load(git: *const Git, refs: *const layout.StackRefs) !?Loaded {
+    const oid = (try git.readDirectRefAlloc(try types.RefName.init(refs.session))) orelse return null;
+    const loaded = try loadAt(git, oid);
+    if (!std.mem.eql(u8, loaded.session.state.work_branch.name.bytes, refs.work)) return error.InvalidEditSession;
+    return loaded;
 }
 pub fn loadAt(git: *const Git, oid: []const u8) !Loaded {
     var loaded = try loadMetadata(git, oid);

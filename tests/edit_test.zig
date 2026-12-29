@@ -7,6 +7,7 @@ const layout = stakrr.layout;
 const cli = @import("support/cli.zig");
 const Repo = @import("support/repo.zig").Repo;
 const fixture = @import("support/edit_fixture.zig");
+const stack_refs = @import("support/stack_refs.zig");
 const setup = fixture.setup;
 const conflictSetup = fixture.conflictSetup;
 const valid = fixture.valid;
@@ -101,7 +102,7 @@ test "abort restores the initial stack and retains the edited commit" {
     defer testing.allocator.free(recorded);
     const work = try repo.git.resolveCommitAlloc("work");
     defer testing.allocator.free(work);
-    const layers = try repo.git.outputRaw(&.{ "show", layout.state_ref ++ ":stack.json" });
+    const layers = try repo.git.outputRaw(&.{ "show", stack_refs.manifest ++ ":stack.json" });
     defer testing.allocator.free(layers);
     try testing.expectError(error.ReplayConflict, edit.run(&repo.git, .restack));
     var workspace = try fixture.workspace(&repo);
@@ -113,7 +114,7 @@ test "abort restores the initial stack and retains the edited commit" {
     // reachable through the operation log
     try repo.expectRef("refs/heads/stakrr/models", recorded);
     try repo.expectRef("refs/heads/work", work);
-    const after = try repo.git.outputRaw(&.{ "show", layout.state_ref ++ ":stack.json" });
+    const after = try repo.git.outputRaw(&.{ "show", stack_refs.manifest ++ ":stack.json" });
     defer testing.allocator.free(after);
     try testing.expectEqualStrings(layers, after);
     try repo.expectOutput(&.{ "symbolic-ref", "HEAD" }, "refs/heads/stakrr/models");
@@ -208,7 +209,8 @@ test "a pending restack rejects every competing stakrr mutation" {
     defer workspace.tmp.dir.close(testing.io);
     try testing.expectError(error.EditInProgress, stack.cut(&repo.git, "new", null));
     try testing.expectError(error.EditInProgress, stack.reset(&repo.git, .{ .delete_layers = true }));
-    try testing.expectError(error.EditInProgress, stack.initStack(&repo.git, "main"));
+    // HEAD is on the edited layer, which already belongs to this stack
+    try testing.expectError(error.BranchInOtherStack, stack.initStack(&repo.git, "main"));
     try testing.expectError(error.EditInProgress, stack.go(&repo.git, "api"));
     try testing.expectError(error.EditInProgress, stack.navigate(&repo.git, .up));
     try workspace.exec(&.{ "checkout", "--ours", "shared" });
@@ -276,7 +278,7 @@ test "refs changed during a conflict are rejected and named" {
     try repo.exec(&.{ "update-ref", "refs/heads/stakrr/api", api });
 
     // a recorded boundary that moved is drift too
-    const record = layout.state_ref;
+    const record = stack_refs.manifest;
     const manifest = (try repo.readRef(record)).?;
     defer testing.allocator.free(manifest);
     try repo.exec(&.{ "update-ref", record, base, manifest });
@@ -333,6 +335,8 @@ test "the common directory lock excludes mutations from every worktree" {
     var repo = try Repo.init();
     defer repo.deinit();
     try setup(&repo);
+    // fail at once instead of waiting for the held lock
+    try repo.exec(&.{ "config", "stakrr.lockTimeout", "0" });
     const other = try linked(&repo, "linked", "main");
     defer other.cwd.?.close(testing.io);
     const common = try repo.git.output(
@@ -466,13 +470,13 @@ test "conflict continuation checks all tracked files with diff.relative enabled"
     defer testing.allocator.free(head);
     const picking = try workspace.git.resolveCommitAlloc("CHERRY_PICK_HEAD");
     defer testing.allocator.free(picking);
-    const session = try repo.git.resolveCommitAlloc(layout.session_ref);
+    const session = try repo.git.resolveCommitAlloc(stack_refs.session);
     defer testing.allocator.free(session);
 
     try testing.expectError(error.DirtyWorkTree, edit.run(&git, .continue_edit));
     try workspace.expectOutput(&.{ "rev-parse", "--verify", "HEAD" }, head);
     try workspace.expectOutput(&.{ "rev-parse", "--verify", "CHERRY_PICK_HEAD" }, picking);
-    try repo.expectRef(layout.session_ref, session);
+    try repo.expectRef(stack_refs.session, session);
     try workspace.exec(&.{ "restore", "model" });
     try edit.run(&git, .continue_edit);
     try noSession(&repo);

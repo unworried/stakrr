@@ -18,8 +18,10 @@ fixtures, fault injection and the manual regression checklist.
 The source layout stays flat: `layout.zig` names persisted refs and the checkpoint
 and publication-intent format versions; `git_types.zig` defines validated refs,
 branch names, OIDs and ref updates; `git.zig` provides Git queries, object plumbing and
-subprocess helpers. `mutation.zig` owns the shared lock from recovery through
-publication, checkout and replay. `ref_transaction.zig` retains publication
+subprocess helpers. `registry.zig` discovers stacks and resolves which one a
+command acts on, read-only. `mutation.zig` owns the repository and stack locks
+from recovery through publication, checkout and replay. `migrate.zig` moves v0.2
+single-stack refs. `ref_transaction.zig` retains publication
 intent for recovery; `ref_backend.zig` implements Git's ref transaction protocol;
 `coordination.zig` provides lock acquisition and worktree guards. `stack.zig`
 owns stack policy and snapshots; `edit.zig` advances the edit workflow;

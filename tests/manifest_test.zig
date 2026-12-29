@@ -7,13 +7,14 @@ const Repo = @import("support/repo.zig").Repo;
 const fixture = @import("support/edit_fixture.zig");
 const cli = @import("support/cli.zig");
 const Snapshot = @import("support/snapshot.zig").Snapshot;
+const stack_refs = @import("support/stack_refs.zig");
 
 fn replaceRaw(repo: *const Repo, raw: []const u8) !void {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const git = repo.git.withAllocator(arena.allocator());
     const oid = try git.commitTree(try git.writeTree(&.{.{ .name = "stack.json", .oid = try git.writeBlob(raw) }}), &.{}, "test malformed manifest");
-    try git.exec(&.{ "update-ref", layout.state_ref, oid });
+    try git.exec(&.{ "update-ref", stack_refs.manifest, oid });
 }
 
 test "one authoritative manifest preserves declared order and boundaries as live tips move" {
@@ -25,9 +26,9 @@ test "one authoritative manifest preserves declared order and boundaries as live
     try stack.cut(&repo.git, "z-first", null);
     testing.allocator.free(try repo.commit("second"));
     try stack.cut(&repo.git, "a-second", null);
-    const manifest = (try repo.readRef(layout.state_ref)).?;
+    const manifest = (try repo.readRef(stack_refs.manifest)).?;
     defer testing.allocator.free(manifest);
-    const raw = try repo.git.outputRaw(&.{ "show", layout.state_ref ++ ":stack.json" });
+    const raw = try repo.git.outputRaw(&.{ "show", stack_refs.manifest ++ ":stack.json" });
     defer testing.allocator.free(raw);
     try fixture.on(&repo, "z-first");
     testing.allocator.free(try repo.commit("moved"));
@@ -37,9 +38,9 @@ test "one authoritative manifest preserves declared order and boundaries as live
     try testing.expectEqualStrings("refs/heads/stakrr/a-second", view.layers[1].branch);
     try testing.expect(view.layers[0].stale.?);
     try testing.expectEqual(@as(usize, 1), view.layers[0].commits.?);
-    try repo.expectRef(layout.state_ref, manifest);
-    try repo.expectOutput(&.{ "show", layout.state_ref ++ ":stack.json" }, raw);
-    try repo.expectOutput(&.{ "for-each-ref", "--format=%(refname)", "refs/stakrr/" }, layout.state_ref);
+    try repo.expectRef(stack_refs.manifest, manifest);
+    try repo.expectOutput(&.{ "show", stack_refs.manifest ++ ":stack.json" }, raw);
+    try repo.expectOutput(&.{ "for-each-ref", "--format=%(refname)", "refs/stakrr/" }, stack_refs.manifest);
 }
 
 test "status renders missing and symbolic branches with available evidence and refuses mutation" {
@@ -66,7 +67,7 @@ test "status renders missing and symbolic branches with available evidence and r
     }
 }
 
-test "invalid ancestry and unexpected namespace branches remain observable without adoption" {
+test "invalid ancestry stays observable and unlisted prefix branches are never adopted" {
     var repo = try Repo.init();
     defer repo.deinit();
     try fixture.setup(&repo);
@@ -74,8 +75,8 @@ test "invalid ancestry and unexpected namespace branches remain observable witho
     var view = try stack.observe(&repo.git);
     defer view.deinit();
     try testing.expectEqual(@as(usize, 2), view.layers.len);
-    try testing.expectEqual(stack.Issue.Kind.unexpected_layer, view.issues[0].kind);
-    try testing.expectError(error.InvalidStack, stack.go(&repo.git, "unexpected"));
+    try testing.expectEqual(@as(usize, 0), view.issues.len);
+    try testing.expectError(error.UnknownCut, stack.go(&repo.git, "unexpected"));
     try repo.exec(&.{ "branch", "-D", "stakrr/unexpected" });
     try repo.exec(&.{ "switch", "--quiet", "--orphan", "unrelated" });
     testing.allocator.free(try repo.commit("unrelated"));
@@ -132,7 +133,7 @@ test "manifest parents deterministically retain anchor and recorded boundaries a
         try repo.exec(&.{ "fsck", "--no-reflogs", "--full" });
         // Reset archives the old manifest before removing its last direct root.
         _ = try stack.reset(&repo.git, .{ .delete_layers = true });
-        try repo.expectNoRef(layout.state_ref);
+        try repo.expectNoRef(stack_refs.manifest);
         try repo.exec(&.{ "reflog", "expire", "--expire=now", "--expire-unreachable=now", "--all" });
         try repo.exec(&.{ "gc", "--prune=now" });
         try repo.exec(&.{ "cat-file", "-e", snapshot.manifest_oid });
@@ -153,21 +154,21 @@ test "undo stub returns exit one without invoking Git even outside a repository"
     try testing.expectEqualStrings("error: unimplemented\n", result.stderr);
 }
 
-test "reserved namespace root collision is reported and never adopted" {
+test "a branch at the layer prefix root blocks cuts beneath it and is never adopted" {
     var repo = try Repo.init();
     defer repo.deinit();
     const base = try repo.initWork();
     defer testing.allocator.free(base);
     try repo.exec(&.{ "branch", "stakrr", "main" });
-    try testing.expectError(error.ExistingStackRefs, stack.initStack(&repo.git, "main"));
-    try repo.exec(&.{ "branch", "-D", "stakrr" });
     try stack.initStack(&repo.git, "main");
-    try repo.exec(&.{ "branch", "stakrr", "main" });
+    testing.allocator.free(try repo.commit("layer"));
     var view = try stack.observe(&repo.git);
     defer view.deinit();
     try testing.expectEqual(@as(usize, 0), view.layers.len);
-    try testing.expectEqual(stack.Issue.Kind.unexpected_layer, view.issues[0].kind);
-    try testing.expectError(error.InvalidStack, stack.cut(&repo.git, "refused", null));
+    try testing.expectEqual(@as(usize, 0), view.issues.len);
+    try testing.expectError(error.BranchExists, stack.cut(&repo.git, "refused", null));
+    try repo.expectNoRef("refs/heads/stakrr/refused");
+    try repo.expectRef("refs/heads/stakrr", base);
 }
 
 test "reset archives corrupt manifest objects before deleting their final root" {
@@ -177,9 +178,9 @@ test "reset archives corrupt manifest objects before deleting their final root" 
         testing.allocator.free(try repo.initStack());
         const raw = try repo.git.writeBlob("corrupt manifest bytes\x00\xff");
         defer testing.allocator.free(raw);
-        try repo.exec(&.{ "update-ref", layout.state_ref, raw });
+        try repo.exec(&.{ "update-ref", stack_refs.manifest, raw });
         _ = try stack.reset(&repo.git, .{});
-        try repo.expectNoRef(layout.state_ref);
+        try repo.expectNoRef(stack_refs.manifest);
         try repo.exec(&.{ "reflog", "expire", "--expire=now", "--all" });
         try repo.exec(&.{ "gc", "--prune=now" });
         try repo.expectOutput(&.{ "cat-file", "blob", raw }, "corrupt manifest bytes\x00\xff");
@@ -194,9 +195,9 @@ test "cut refuses a snapshot invalidated by state publication or reset before it
         const base = try repo.initStack();
         defer testing.allocator.free(base);
         testing.allocator.free(try repo.commit("work"));
-        const old = (try repo.readRef(layout.state_ref)).?;
+        const old = (try repo.readRef(stack_refs.manifest)).?;
         defer testing.allocator.free(old);
-        const tree = try repo.git.output(&.{ "rev-parse", layout.state_ref ++ "^{tree}" });
+        const tree = try repo.git.output(&.{ "rev-parse", stack_refs.manifest ++ "^{tree}" });
         defer testing.allocator.free(tree);
         const replacement = try repo.git.commitTree(tree, &.{ base, old }, "concurrent manifest publication");
         defer testing.allocator.free(replacement);
@@ -204,15 +205,15 @@ test "cut refuses a snapshot invalidated by state publication or reset before it
         defer branches.deinit(testing.allocator);
         try cli.installFaultShim(&repo);
         try repo.env.put("STAKRR_TEST_RACE_LABEL", "stakrr: cut");
-        try repo.env.put("STAKRR_TEST_RACE_REF", layout.state_ref);
+        try repo.env.put("STAKRR_TEST_RACE_REF", stack_refs.manifest);
         try repo.env.put("STAKRR_TEST_RACE_OLD", old);
         try repo.env.put("STAKRR_TEST_RACE_NEW", if (reset) "0000000000000000000000000000000000000000" else replacement);
         const result = try cli.run(&repo, &.{ "cut", "refused" });
         defer result.deinit();
         try testing.expectEqual(@as(?u8, 1), result.code);
         try repo.expectNoRef("refs/heads/stakrr/refused");
-        try repo.expectNoRef(layout.transaction_ref);
-        if (reset) try repo.expectNoRef(layout.state_ref) else try repo.expectRef(layout.state_ref, replacement);
+        try repo.expectNoRef(stack_refs.transaction);
+        if (reset) try repo.expectNoRef(stack_refs.manifest) else try repo.expectRef(stack_refs.manifest, replacement);
         for (branches.refs) |ref| try repo.expectRef(ref.name.bytes, ref.oid.hex());
         try repo.expectOutput(&.{ "status", "--porcelain" }, "");
     }
@@ -223,7 +224,9 @@ test "declared reversed or coincident boundaries are reported without sorting or
         var repo = try Repo.init();
         defer repo.deinit();
         try fixture.setup(&repo);
-        const loaded = try stakrr.state_store.load(&repo.git);
+        var refs = try layout.StackRefs.init(testing.allocator, stack_refs.name);
+        defer refs.deinit(testing.allocator);
+        const loaded = try stakrr.state_store.load(&repo.git, &refs);
         defer testing.allocator.free(loaded.oid);
         var owned = loaded.state;
         defer owned.deinit();
@@ -233,7 +236,7 @@ test "declared reversed or coincident boundaries are reported without sorting or
         state.layers = &layers;
         const changed = try stakrr.state_store.create(&repo.git, state);
         defer testing.allocator.free(changed);
-        try repo.exec(&.{ "update-ref", layout.state_ref, changed, loaded.oid });
+        try repo.exec(&.{ "update-ref", stack_refs.manifest, changed, loaded.oid });
         const parents = try repo.git.output(&.{ "show", "--no-patch", "--format=%P", changed });
         defer testing.allocator.free(parents);
         const expected_parents = if (coincident)

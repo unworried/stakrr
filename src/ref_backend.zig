@@ -69,7 +69,8 @@ const Publication = struct { result: std.process.RunResult, rejected: bool };
 /// refs. Check their types only after prepare acknowledges those locks,
 /// and keep stdin open so Git cannot publish before we choose commit.
 fn inputRefTransaction(self: *const Git, message: []const u8, data: []const u8, updates: []const RefUpdate) !Publication {
-    const argv = &.{ "git", "update-ref", "--no-deref", "--create-reflog", "-m", message, "--stdin" };
+    // Parallel stacks delete refs concurrently and contend for packed-refs.lock.
+    const argv = &.{ "git", "-c", "core.packedRefsTimeout=10000", "update-ref", "--no-deref", "--create-reflog", "-m", message, "--stdin" };
     var child = try std.process.spawn(self.io, .{
         .argv = argv,
         .cwd = if (self.cwd) |dir| .{ .dir = dir } else .inherit,

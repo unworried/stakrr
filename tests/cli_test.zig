@@ -140,12 +140,12 @@ test "cli: help aligns the command list" {
     try testing.expect(std.mem.indexOf(
         u8,
         help.stdout,
-        "\n  cut <name> [--at <rev>]       create the next layer\n",
+        "\n  cut <name> [--at <rev>]              create the next layer\n",
     ) != null);
     try testing.expect(std.mem.indexOf(
         u8,
         help.stdout,
-        "\n  status                        display layers and unstacked commits\n",
+        "\n  status                               display layers and unstacked commits\n",
     ) != null);
 }
 
@@ -275,7 +275,7 @@ test "cli: conflict status shows detached replay and a resolution hint" {
     const aborted = try stakrr(&repo, &.{"abort"});
     defer aborted.deinit();
     try testing.expectEqualStrings(
-        "restack aborted; returned to stakrr/p1\nretained edits: stakrr log (refs/stakrr/oplog)\n",
+        "restack aborted; returned to stakrr/p1\nretained edits: stakrr log (refs/stakrr/oplogs/work)\n",
         aborted.stdout,
     );
 }
@@ -342,6 +342,8 @@ test "cli: mutation lock is shared across worktrees and leaves user state unchan
         var repo = try Repo.initOptions(.{ .object_format = format });
         defer repo.deinit();
         try setup(&repo);
+        // fail at once instead of waiting for the held lock
+        try repo.exec(&.{ "config", "stakrr.lockTimeout", "0" });
         try repo.exec(&.{ "worktree", "add", "-q", "linked", "main" });
         var linked = try repo.tmp.dir.openDir(testing.io, "linked", .{});
         defer linked.close(testing.io);
@@ -382,7 +384,10 @@ test "cli: mutation lock is shared across worktrees and leaves user state unchan
                     defer result.deinit();
                     try testing.expectEqual(@as(?u8, 1), result.code);
                     try testing.expectEqualStrings("", result.stdout);
-                    try testing.expectEqualStrings("error: another stakrr mutation is running\n", result.stderr);
+                    // the file still names the last exclusive holder (the earlier cut)
+                    const refusal = "error: another stakrr mutation is running\n";
+                    try testing.expect(std.mem.startsWith(u8, result.stderr, refusal));
+                    try testing.expect(std.mem.startsWith(u8, result.stderr[refusal.len..], "git: lock held by pid "));
                     try before.expectUnchanged(&repo);
                 }
                 const status = try stakrrAt(&repo, &.{"status"}, cwd);
@@ -433,6 +438,7 @@ test "cli: mutation lock preserves a separate Git directory path ending in a new
     const git_dir = try repo.tmp.dir.realPathFileAlloc(testing.io, "storage\n", testing.allocator);
     defer testing.allocator.free(git_dir);
     try repo.env.put("GIT_DIR", git_dir);
+    try repo.exec(&.{ "config", "stakrr.lockTimeout", "0" });
     {
         const guard = try repo.tmp.dir.createFile(testing.io, "storage\n/stakrr.lock", .{
             .truncate = false,
@@ -448,4 +454,22 @@ test "cli: mutation lock preserves a separate Git directory path ending in a new
     const result = try stakrr(&repo, &.{ "init", "--base", "main" });
     defer result.deinit();
     try testing.expectEqual(@as(?u8, 0), result.code);
+}
+
+test "cli: a lock timeout names the recorded holder" {
+    var repo = try Repo.init();
+    defer repo.deinit();
+    try setup(&repo);
+    try repo.exec(&.{ "config", "stakrr.lockTimeout", "0" });
+    try repo.tmp.dir.writeFile(testing.io, .{ .sub_path = ".git/stakrr.lock", .data = "pid 42, repository, git dir /elsewhere" });
+    const guard = try repo.tmp.dir.createFile(testing.io, ".git/stakrr.lock", .{
+        .truncate = false,
+        .lock = .exclusive,
+        .lock_nonblocking = true,
+    });
+    defer guard.close(testing.io);
+    const blocked = try stakrr(&repo, &.{ "init", "--base", "main" });
+    defer blocked.deinit();
+    try testing.expectEqual(@as(?u8, 1), blocked.code);
+    try testing.expect(std.mem.indexOf(u8, blocked.stderr, "lock held by pid 42, repository, git dir /elsewhere") != null);
 }

@@ -6,6 +6,8 @@ const Diagnostics = stakrr.git.Diagnostics;
 const stack = stakrr.stack;
 const edit = stakrr.edit;
 const fix = stakrr.fix;
+const registry = stakrr.registry;
+const migrate = stakrr.migrate;
 const term = @import("term.zig");
 const Terminal = term.Terminal;
 const cli = @import("cli.zig");
@@ -20,7 +22,8 @@ pub fn main(init: std.process.Init) !void {
 
     const env = init.environ_map;
 
-    const command = cli.parseArgs(args) catch |err| fail(init.io, env, err, null, null);
+    const invocation = cli.parse(allocator, args) catch |err| fail(init.io, env, err, null, null);
+    const command = invocation.command;
 
     var stdout_buffer: [4096]u8 = undefined;
     const stdout_file = std.Io.File.stdout();
@@ -32,10 +35,13 @@ pub fn main(init: std.process.Init) !void {
     };
 
     var diagnostics: Diagnostics = .{};
+    const fallback = env.get("STAKRR_STACK");
     const git = Git{
         .allocator = allocator,
         .io = init.io,
         .diagnostics = &diagnostics,
+        .stack = invocation.stack,
+        .stack_fallback = if (fallback) |name| if (name.len != 0) name else null else null,
     };
 
     runCommand(&git, out, command) catch |err| {
@@ -51,6 +57,7 @@ pub fn main(init: std.process.Init) !void {
                 writer.interface.flush() catch {};
             }
         }
+        if (err == error.AmbiguousStack or err == error.NoStack) printCandidates(&git, init.io);
         const drift = if (err == error.EditStateChanged) edit.findDrift(&git) catch null else null;
         fail(init.io, env, err, &diagnostics, drift);
     };
@@ -67,17 +74,31 @@ fn runCommand(
         .help => try render.printHelp(out),
         .version => try stdout.print("stakrr {s}\n", .{build_options.version}),
         .init => |options| {
-            try stack.initStack(git, options.base);
+            try stack.initStackWith(git, .{ .base = options.base, .prefix = options.prefix });
             try stdout.writeAll("stack initialized on ");
             try term.styled(out, .accent, "{s}", .{options.base});
             try stdout.writeByte('\n');
+        },
+        .migrate => {
+            var result = try migrate.migrate(git);
+            defer result.deinit();
+            if (result.stack) |name| {
+                try stdout.writeAll("migrated v0.2 stack state to ");
+                try term.styled(out, .accent, "{s}", .{name});
+                try stdout.writeByte('\n');
+            } else try stdout.writeAll("no v0.2 stack state to migrate\n");
+            if (result.legacy_refs.len != 0) {
+                try term.styled(out, .warn, "v0.1 refs remain; stakrr never deletes them:\n", .{});
+                for (result.legacy_refs) |name| try stdout.print("  {s}\n", .{name});
+                try stdout.writeAll("after preserving anything you need: git update-ref -d <ref>\n");
+            }
         },
         .status => {
             // both views validate the repository before HEAD is read
             if (edit.readStatus(git) catch |err| switch (err) {
                 error.RefTransactionPending => null,
                 error.InvalidEditSession => blk: {
-                    try stdout.writeAll("issue: refs/stakrr/edit: invalid progress; preserve workspace files before stakrr quit\n");
+                    try stdout.writeAll("issue: edit session: invalid progress; preserve workspace files before stakrr quit\n");
                     break :blk null;
                 },
                 else => return err,
@@ -97,8 +118,10 @@ fn runCommand(
         .undo => return error.Unimplemented,
         .go => |name| {
             try stack.go(git, name);
+            const current = try git.head();
+            defer if (current) |ref| git.allocator.free(ref);
             try stdout.writeAll("switched to ");
-            try term.styled(out, .accent, "stakrr/{s}", .{name});
+            try term.styled(out, .accent, "{s}", .{shortRef(current orelse name)});
             try stdout.writeByte('\n');
         },
         .log => {
@@ -117,30 +140,32 @@ fn runCommand(
                 else => return err,
             };
             if (recovered) return stdout.writeAll("interrupted operation completed\n");
+            const oplog = if (previous_status) |status| try std.fmt.allocPrint(git.allocator, stakrr.layout.oplogs_prefix ++ "{s}", .{status.stack}) else "its operation log";
             if (request == .quit) {
                 if (previous_status) |status| try stdout.print("preserved workspace: {s}\n", .{status.workspace});
                 try stdout.writeAll("restack dropped; HEAD and branches left as they are\n" ++
-                    "check the stack with 'stakrr status' (it may need 'stakrr reset')\n" ++
-                    "retained: stakrr log (" ++ stakrr.layout.oplog_ref ++ ")\n");
+                    "check the stack with 'stakrr status' (it may need 'stakrr reset')\n");
+                try stdout.print("retained: stakrr log ({s})\n", .{oplog});
                 return;
             }
             try stdout.print("restack {s}; returned to ", .{if (request == .abort) "aborted" else "completed"});
             try term.styled(out, .accent, "{s}", .{shortRef(destination orelse "original branch")});
             try stdout.writeByte('\n');
             if (request == .abort)
-                try stdout.writeAll("retained edits: stakrr log (" ++ stakrr.layout.oplog_ref ++ ")\n");
+                try stdout.print("retained edits: stakrr log ({s})\n", .{oplog});
         },
         .fix => |options| {
             var result = try fix.fix(git, options);
             defer result.deinit(git.allocator);
             try stdout.writeAll("fixed ");
-            try term.styled(out, .accent, "stakrr/{s}", .{result.layer});
+            try term.styled(out, .accent, "{s}", .{result.branch});
             try stdout.print("; replayed {d} {s}\n", .{ result.replayed, plural(result.replayed, "commit", "commits") });
         },
         .cut => |options| {
-            try stack.cut(git, options.name, options.at);
+            const branch = try stack.cutLayer(git, options.name, options.at);
+            defer git.allocator.free(branch);
             try stdout.writeAll("created layer: ");
-            try term.styled(out, .accent, "stakrr/{s}", .{options.name});
+            try term.styled(out, .accent, "{s}", .{shortRef(branch)});
             try stdout.writeByte('\n');
         },
         .reset => |options| {
@@ -152,12 +177,12 @@ fn runCommand(
                     plural(result.deleted_layers, "branch", "branches"),
                 });
             if (result.kept_layers != 0) {
-                try term.styled(out, .warn, "kept {d} layer {s} under stakrr/", .{
+                try term.styled(out, .warn, "kept {d} layer {s}", .{
                     result.kept_layers,
                     plural(result.kept_layers, "branch", "branches"),
                 });
                 try stdout.writeAll(
-                    "; remove them or run 'stakrr reset --delete-layers' before re-initializing\n",
+                    "; remove them or run 'stakrr reset --delete-layers' before cutting the same names again\n",
                 );
             }
         },
@@ -168,6 +193,31 @@ fn runCommand(
             });
         },
     }
+}
+
+/// After an ambiguous or missing stack, list the stacks `--stack` accepts:
+/// those built on the current branch when several are, else every stack.
+fn printCandidates(git: *const Git, io: std.Io) void {
+    var stacks = registry.index(git) catch return;
+    defer stacks.deinit();
+    if (stacks.entries.len == 0) return;
+    var based: std.ArrayList(*const registry.Entry) = .empty;
+    defer based.deinit(git.allocator);
+    if (git.currentBranchAlloc() catch null) |head| {
+        defer git.allocator.free(head);
+        stacks.basedOn(head, &based, git.allocator) catch based.clearRetainingCapacity();
+    }
+    var buf: [2048]u8 = undefined;
+    var writer = std.Io.File.stderr().writer(io, &buf);
+    const w = &writer.interface;
+    if (based.items.len > 1) {
+        w.writeAll("stacks on this branch:\n") catch {};
+        for (based.items) |entry| w.print("  stakrr --stack {s} ...\n", .{entry.name}) catch {};
+    } else {
+        w.writeAll("stacks in this repository:\n") catch {};
+        for (stacks.entries) |entry| w.print("  stakrr --stack {s} ...\n", .{entry.name}) catch {};
+    }
+    w.flush() catch {};
 }
 
 /// report a failure on stderr and exit; never returns an error from main,
@@ -195,7 +245,7 @@ fn fail(
         stderr.print(" unexpected failure ({s})\n", .{@errorName(err)}) catch {};
     }
 
-    if (err == error.GitFailed or err == error.SymbolicRef or err == error.RefTransactionChanged) {
+    if (err == error.GitFailed or err == error.SymbolicRef or err == error.RefTransactionChanged or err == error.MutationInProgress) {
         if (diagnostics) |diag| {
             if (diag.len != 0) {
                 term.styled(errout, .dim, "git:", .{}) catch {};
@@ -226,6 +276,19 @@ fn exitCode(err: anyerror) u8 {
 fn userError(err: anyerror) ?[]const u8 {
     return switch (err) {
         error.MutationInProgress => "another stakrr mutation is running",
+        error.NoStack => "no stack found here; switch to a stack's branch or pass --stack <name>",
+        error.AmbiguousStack => "more than one stack matches this checkout; pass --stack <name>",
+        error.LegacyStateFound => "found single-stack state from stakrr v0.2; run 'stakrr migrate' first",
+        error.InvalidStackName => "invalid stack name (a stack is named by its work branch)",
+        error.BranchExists => "a branch with that name already exists or conflicts with one",
+        error.BranchInOtherStack => "that branch belongs to another stack",
+        error.StackNameConflict => "this branch name conflicts with another stack's branches",
+        error.LayerIsOtherBase => "a layer is another stack's base; keep the layers or reset that stack first",
+        error.InvalidLayerPrefix => "invalid layer prefix (check --prefix or stakrr.prefix)",
+        error.NothingToMigrate => "nothing to migrate",
+        error.MigrationTargetExists => "the stack already has state; inspect refs/stakrr/stacks before migrating",
+        error.MigrationStackMismatch => "--stack names a different work branch than the v0.2 state; omit it",
+        error.MigrationNeedsStack => "cannot tell which work branch the v0.2 state belongs to; pass --stack <work-branch>",
         error.EditInProgress => "a restack is pending " ++
             "(finish with 'stakrr continue' or 'stakrr abort')",
         error.BranchOccupied => "a required branch is checked out in another worktree",
@@ -257,14 +320,13 @@ fn userError(err: anyerror) ?[]const u8 {
         error.UnknownCommand => "unknown command (run 'stakrr help')",
         error.NotInitialized => "stack not initialized (run 'stakrr init --base <branch>')",
         error.AlreadyInitialized => "stack already initialized (run 'stakrr reset' to start over)",
-        error.ExistingStackRefs => "existing stakrr refs found " ++
-            "(run 'stakrr reset --delete-layers' to remove them)",
-        error.ReservedBranchNamespace => "base and work branches cannot use stakrr/",
+        error.InitStackMismatch => "init adopts the current branch; switch to the --stack branch first",
         error.BaseEqualsWork => "base and work branches must differ",
+        error.ReservedBranchNamespace => "base or work branch blocks the layer prefix (pick another --prefix)",
         error.BaseNotFound => "base branch not found (it must be a local branch)",
         error.BaseNotAncestor => "base is not an ancestor of work",
         error.MergeCommitsUnsupported => "merge commits in the stack are unsupported",
-        error.InvalidManifest => "invalid stack manifest at refs/stakrr/state; inspect it before resetting",
+        error.InvalidManifest => "invalid stack manifest; inspect it (stakrr stacks) before resetting",
         error.UnsupportedManifestVersion => "unsupported stack manifest version",
         error.InvalidStack, error.InvalidLayerBoundary => "stack refs are inconsistent with the rolling branch " ++
             "(run 'stakrr reset' to start over)",
@@ -288,10 +350,10 @@ fn userError(err: anyerror) ?[]const u8 {
         error.InvalidGitOutput => "unexpected output from git",
         error.UnsupportedGitVersion => "fix requires Git 2.40 or newer (merge-tree --merge-base)",
         error.UnsupportedRefStorage => "stack ref discovery requires Git's files ref storage (loose or packed refs)",
-        error.InvalidRefTransaction => "invalid interrupted ref transaction; inspect refs/stakrr/transaction before retrying",
+        error.InvalidRefTransaction => "invalid interrupted ref transaction; inspect it (stakrr status) before retrying",
         error.RefTransactionPending => "ref publication is pending (run 'stakrr continue')",
         error.RefTransactionChanged => "interrupted ref transaction has unexpected refs; " ++
-            "restore its recorded values before retrying (git show refs/stakrr/transaction:transaction.json)",
+            "restore its recorded values before retrying (git show <intent ref from stakrr status>:transaction.json)",
         error.StreamTooLong => "git output exceeded the size limit",
         error.FileNotFound => "git executable not found on PATH",
         error.OutOfMemory => "out of memory",
@@ -317,7 +379,7 @@ test "exit codes distinguish usage, conflict, dirty tree and drift" {
 }
 
 test "every domain error has a user message" {
-    inline for (@typeInfo(stack.Error || edit.Error || fix.Error).error_set.error_names.?) |name| {
+    inline for (@typeInfo(stack.Error || edit.Error || fix.Error || migrate.Error).error_set.error_names.?) |name| {
         try testing.expect(userError(@field(anyerror, name)) != null);
     }
 }

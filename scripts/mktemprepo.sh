@@ -52,6 +52,24 @@ commit "auto:feat2:api"
 commit "auto:feat3:ui"
 commit "auto:feat4:cleanup"
 
+# WORKTREES=1: a bare clone with linked worktrees (main, a, b), like a
+# repository where each worktree holds its own stack.
+if [[ "${WORKTREES:-0}" == "1" ]]; then
+    seed="$repo/seed"
+    mkdir "$seed"
+    mv "$repo/.git" "$seed/.git"
+    git clone -q --bare "$seed" "$repo/.bare"
+    rm -rf -- "$seed"
+    printf 'gitdir: ./.bare\n' > "$repo/.git"
+    git -C "$repo" config user.name "Stakrr Test"
+    git -C "$repo" config user.email "test@stakrr.local"
+    git -C "$repo" config commit.gpgsign false
+    git -C "$repo" config core.hooksPath /dev/null
+    git -C "$repo" worktree add -q "$repo/main" main
+    git -C "$repo" worktree add -q -b a "$repo/a" "$rollbranch"
+    git -C "$repo" worktree add -q -b b "$repo/b" "$rollbranch"
+fi
+
 # Make the local build accessible inside the shell.
 PATH="$(dirname "$bin"):$PATH" && export PATH
 export STAKRR="$bin"
@@ -76,10 +94,18 @@ echo
 git log --oneline --graph --decorate --all
 echo
 echo "${dim}try${reset}"
-echo "  stakrr init --base main"
-echo "  stakrr cut models --at HEAD~3"
-echo "  stakrr status"
-echo "  git show refs/stakrr/state:stack.json"
+if [[ "${WORKTREES:-0}" == "1" ]]; then
+    echo "  git config stakrr.prefix jack/"
+    echo "  cd a && stakrr init --base main && stakrr cut models --at HEAD~3"
+    echo "  cd ../b && stakrr init --base main && stakrr cut models   # BranchExists"
+    echo "  stakrr stacks --json"
+    echo "  cd ../main && stakrr status                              # AmbiguousStack"
+else
+    echo "  stakrr init --base main"
+    echo "  stakrr cut models --at HEAD~3"
+    echo "  stakrr status"
+    echo "  git show refs/stakrr/stacks/$rollbranch:stack.json"
+fi
 echo
 echo "${dim}exit the shell with 'exit' or ctrl-d${reset}"
 echo

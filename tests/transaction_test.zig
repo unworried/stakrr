@@ -4,7 +4,11 @@ const stakrr = @import("stakrr");
 const Repo = @import("support/repo.zig").Repo;
 const cli = @import("support/cli.zig");
 const fixture = @import("support/edit_fixture.zig");
-const intent_ref = stakrr.layout.transaction_ref;
+const stack_refs = @import("support/stack_refs.zig");
+/// cut, fix, reset and restack journal through their stack's intent
+const intent_ref = stack_refs.transaction;
+/// repository-level mutations, like the ref driver's, use the shared intent
+const repo_intent = stack_refs.repo_transaction;
 
 fn setup(repo: *const Repo) !void {
     testing.allocator.free(try repo.initStack());
@@ -103,11 +107,11 @@ test "partial ref transactions recover in normal bare separate and linked reposi
             defer testing.allocator.free(saved_tree);
             const intent = try repo.git.commitTree(saved_tree, &.{ old, new }, "test partial");
             defer testing.allocator.free(intent);
-            try repo.exec(&.{ "update-ref", intent_ref, intent });
+            try repo.exec(&.{ "update-ref", repo_intent, intent });
             // Git stopped after publishing only the first of the three changes.
             try repo.exec(&.{ "update-ref", "refs/heads/a", new, old });
             try repo.expectRef("refs/heads/a", new);
-            try testing.expect(try repo.hasRef(intent_ref));
+            try testing.expect(try repo.hasRef(repo_intent));
             try repo.exec(&.{ "reflog", "expire", "--expire=now", "--all" });
             try repo.exec(&.{ "gc", "--prune=now" });
             var mutation = try @import("stakrr").mutation.begin(&repo.git, .refs);
@@ -116,7 +120,7 @@ test "partial ref transactions recover in normal bare separate and linked reposi
             try repo.expectRef("refs/heads/a", new);
             try repo.expectRef("refs/stakrr/blob", blob);
             try repo.expectNoRef("refs/stakrr/remove");
-            try repo.expectNoRef(intent_ref);
+            try repo.expectNoRef(repo_intent);
             try repo.exec(&.{ "fsck", "--no-reflogs" });
         }
     }
@@ -238,7 +242,7 @@ test "reset recovery protects own and linked checkouts before completing deletio
         try expectSuccess(&repo, &.{ "reset", "--delete-layers" });
         try repo.expectNoRef(intent_ref);
         try repo.expectNoRef("refs/heads/stakrr/p1");
-        try repo.expectNoRef(stakrr.layout.state_ref);
+        try repo.expectNoRef(stack_refs.manifest);
     }
 }
 
@@ -247,15 +251,15 @@ test "recovery preserves Git owned lock files and retries after their removal" {
     defer repo.deinit();
     try setup(&repo);
     try interrupt(&repo, &.{ "cut", "rolling" }, "stakrr: cut", "0");
-    try repo.tmp.dir.writeFile(testing.io, .{ .sub_path = ".git/refs/stakrr/state.lock", .data = "owned by Git\n" });
+    try repo.tmp.dir.writeFile(testing.io, .{ .sub_path = ".git/refs/stakrr/stacks/work.lock", .data = "owned by Git\n" });
     const refs = try repo.git.output(&.{"show-ref"});
     defer testing.allocator.free(refs);
     const refused = try cli.run(&repo, &.{"up"});
     defer refused.deinit();
     try testing.expectEqual(@as(?u8, 1), refused.code);
     try repo.expectOutput(&.{"show-ref"}, refs);
-    try repo.expectFile(".git/refs/stakrr/state.lock", "owned by Git\n");
-    try repo.tmp.dir.deleteFile(testing.io, ".git/refs/stakrr/state.lock");
+    try repo.expectFile(".git/refs/stakrr/stacks/work.lock", "owned by Git\n");
+    try repo.tmp.dir.deleteFile(testing.io, ".git/refs/stakrr/stacks/work.lock");
     try expectSuccess(&repo, &.{"up"});
     try repo.expectNoRef(intent_ref);
 }
@@ -335,7 +339,7 @@ test "production intent retains commits trees blobs and exact annotated tag byte
         const stopped = try driver(&repo, &.{ "retain", old, new, blob, tree, tag });
         defer stopped.deinit();
         try stopped.expectKilled();
-        try testing.expect(try repo.hasRef(intent_ref));
+        try testing.expect(try repo.hasRef(repo_intent));
         _ = repo.env.swapRemove("STAKRR_TEST_PARTIAL_LABEL");
         try repo.exec(&.{ "reflog", "expire", "--expire=now", "--all" });
         try repo.exec(&.{ "gc", "--prune=now" });
@@ -347,7 +351,7 @@ test "production intent retains commits trees blobs and exact annotated tag byte
         defer recovered.deinit();
         if (recovered.code != 0) std.debug.print("recovery: {s}\n", .{recovered.stderr});
         try testing.expectEqual(@as(?u8, 0), recovered.code);
-        try repo.expectNoRef(intent_ref);
+        try repo.expectNoRef(repo_intent);
         try repo.expectRef("refs/stakrr/commit", new);
         try repo.expectRef("refs/stakrr/blob", blob);
         try repo.expectRef("refs/stakrr/tree", tree);
@@ -370,13 +374,13 @@ test "journal rejects duplicate ref names and its reserved namespace without pub
         try repo.git.createRef("refs/stakrr/same", head),
         try repo.git.createRef("refs/stakrr/same", head),
     } }));
-    for ([_][]const u8{ intent_ref, intent_ref ++ "/nested" }) |name| {
+    for ([_][]const u8{ repo_intent, repo_intent ++ "/nested", intent_ref, stakrr.layout.transactions_prefix ++ "other" }) |name| {
         try testing.expectError(error.InvalidRefName, mutation.publish(.{ .message = "reserved", .updates = &.{
             try repo.git.createRef(name, head),
             try repo.git.createRef("refs/stakrr/other", head),
         } }));
     }
-    try repo.expectNoRef(intent_ref);
+    try repo.expectNoRef(repo_intent);
     try repo.expectNoRef("refs/stakrr/same");
     try repo.expectNoRef("refs/stakrr/other");
     try repo.expectOutput(&.{ "rev-parse", "--verify", "HEAD" }, head);
@@ -419,7 +423,7 @@ test "reset recovery refuses to delete the caller's checked-out layer" {
         try repo.expectNoRef("refs/heads/stakrr/models");
         try repo.expectNoRef("refs/heads/stakrr/api");
         try repo.expectOutput(&.{ "status", "--porcelain" }, "");
-        try repo.expectNoRef(stakrr.layout.state_ref);
+        try repo.expectNoRef(stack_refs.manifest);
     }
 }
 
@@ -437,7 +441,7 @@ test "restack and archival recover after partial publication" {
         try stopped.expectKilled();
         _ = repo.env.swapRemove("STAKRR_TEST_PARTIAL_LABEL");
 
-        if (try repo.hasRef(stakrr.layout.session_ref)) {
+        if (try repo.hasRef(stack_refs.session)) {
             try cli.expectSuccess(&repo, &.{"continue"});
         } else {
             // The session deletion was published before the oplog update.
@@ -635,7 +639,7 @@ test "recovery preserves Git locks and refuses branches occupied in another work
     try repo.expectOutput(&.{"show-ref"}, before);
     try other.exec(&.{ "switch", "-q", "--detach" });
 
-    const path = try repo.git.path(&.{ "rev-parse", "--git-path", "refs/stakrr/state.lock" });
+    const path = try repo.git.path(&.{ "rev-parse", "--git-path", "refs/stakrr/stacks/work.lock" });
     defer testing.allocator.free(path);
     try repo.write(path, "owned by Git\n");
     const locked = try cli.run(&repo, &.{"continue"});
