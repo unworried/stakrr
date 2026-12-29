@@ -339,7 +339,7 @@ test "stack locks exclude only their stack; the repository lock excludes all" {
     const other = try secondStack(&repo, "jack/");
     defer other.cwd.?.close(testing.io);
     try repo.exec(&.{ "config", "stakrr.lockTimeout", "0" });
-    const common = try repo.git.output(&.{ "rev-parse", "--path-format=absolute", "--git-common-dir" });
+    const common = try repo.git.commonDir();
     defer testing.allocator.free(common);
     {
         const name = try stakrr.coordination.stackLockName(testing.allocator, "work");
@@ -373,7 +373,7 @@ test "a stack lock released within stakrr.lockTimeout lets the command wait and 
     defer repo.deinit();
     try fixture.setup(&repo);
     try repo.exec(&.{ "config", "stakrr.lockTimeout", "5000" });
-    const common = try repo.git.output(&.{ "rev-parse", "--path-format=absolute", "--git-common-dir" });
+    const common = try repo.git.commonDir();
     defer testing.allocator.free(common);
     const name = try stakrr.coordination.stackLockName(testing.allocator, "work");
     defer testing.allocator.free(name);
@@ -538,7 +538,7 @@ test "init and layer deletion wait for every other stack mutation" {
     defer other.cwd.?.close(testing.io);
     try commit(&other, "other work");
     try repo.exec(&.{ "config", "stakrr.lockTimeout", "0" });
-    const common = try repo.git.output(&.{ "rev-parse", "--path-format=absolute", "--git-common-dir" });
+    const common = try repo.git.commonDir();
     defer testing.allocator.free(common);
     const path = try std.fs.path.join(testing.allocator, &.{ common, "stakrr.lock" });
     defer testing.allocator.free(path);

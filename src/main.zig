@@ -35,6 +35,7 @@ pub fn main(init: std.process.Init) !void {
     };
 
     var diagnostics: Diagnostics = .{};
+    var cache: stakrr.git.Cache = .{ .allocator = allocator };
     const fallback = env.get("STAKRR_STACK");
     const git = Git{
         .allocator = allocator,
@@ -42,6 +43,7 @@ pub fn main(init: std.process.Init) !void {
         .diagnostics = &diagnostics,
         .stack = invocation.stack,
         .stack_fallback = if (fallback) |name| if (name.len != 0) name else null else null,
+        .cache = &cache,
     };
 
     // Completion output is best effort and never reports errors.
@@ -110,9 +112,12 @@ fn runCommand(
             }
         },
         .status => |options| {
-            if (options.json) return statusJson(git, out);
-            // both views validate the repository before HEAD is read
-            if (edit.readStatus(git) catch |err| switch (err) {
+            // resolve once; both views validate the repository before HEAD is read
+            try git.ensureWorkTree();
+            var refs = try registry.resolve(git);
+            defer refs.deinit(git.allocator);
+            if (options.json) return statusJson(git, out, &refs);
+            if (edit.readStatusOf(git, &refs) catch |err| switch (err) {
                 error.RefTransactionPending => null,
                 error.InvalidEditSession => blk: {
                     try stdout.writeAll("issue: edit session: invalid progress; preserve workspace files before stakrr quit\n");
@@ -126,7 +131,7 @@ fn runCommand(
                 defer if (current) |ref| git.allocator.free(ref);
                 return render.printEditStatus(out, status, current);
             }
-            var snapshot = try stack.observe(git);
+            var snapshot = try stack.observeStack(git, &refs);
             defer snapshot.deinit();
             const current = try git.head();
             defer if (current) |ref| git.allocator.free(ref);
@@ -213,15 +218,13 @@ fn runCommand(
 }
 
 /// `status --json`: the observed stack and any pending restack, combined.
-fn statusJson(git: *const Git, out: Terminal) !void {
-    var refs = try registry.resolve(git);
-    defer refs.deinit(git.allocator);
-    var session = edit.readStatus(git) catch |err| switch (err) {
+fn statusJson(git: *const Git, out: Terminal, refs: *const stakrr.layout.StackRefs) !void {
+    var session = edit.readStatusOf(git, refs) catch |err| switch (err) {
         error.RefTransactionPending, error.InvalidEditSession => null,
         else => return err,
     };
     defer if (session) |*status| status.deinit();
-    var view: ?stack.StackObservation = stack.observeStack(git, &refs) catch |err| switch (err) {
+    var view: ?stack.StackObservation = stack.observeStack(git, refs) catch |err| switch (err) {
         error.NotInitialized => if (session == null) return err else null,
         else => return err,
     };
@@ -235,9 +238,10 @@ fn statusJson(git: *const Git, out: Terminal) !void {
 fn complete(git: *const Git, out: Terminal, target: cli.Completion) !void {
     switch (target) {
         .stacks => {
-            var stacks = try registry.index(git);
-            defer stacks.deinit();
-            for (stacks.entries) |entry| try out.writer.print("{s}\n", .{entry.name});
+            // Names alone: no manifest needs decoding.
+            var listed = try git.listDirectRefs(stakrr.layout.stacks_prefix);
+            defer listed.deinit(git.allocator);
+            for (listed.refs) |ref| try out.writer.print("{s}\n", .{ref.name.bytes[stakrr.layout.stacks_prefix.len..]});
         },
         .cuts => {
             var refs = try registry.resolve(git);
@@ -257,18 +261,17 @@ fn printCandidates(git: *const Git, io: std.Io) void {
     var stacks = registry.index(git) catch return;
     defer stacks.deinit();
     if (stacks.entries.len == 0) return;
-    var based: std.ArrayList(*const registry.Entry) = .empty;
-    defer based.deinit(git.allocator);
-    if (git.currentBranchAlloc() catch null) |head| {
-        defer git.allocator.free(head);
-        stacks.basedOn(head, &based, git.allocator) catch based.clearRetainingCapacity();
-    }
+    const head = git.currentBranchAlloc() catch null;
+    defer if (head) |ref| git.allocator.free(ref);
+    var based = stacks.basedOn(head orelse "");
+    var probe = based;
+    const several = probe.next() != null and probe.next() != null;
     var buf: [2048]u8 = undefined;
     var writer = std.Io.File.stderr().writer(io, &buf);
     const w = &writer.interface;
-    if (based.items.len > 1) {
+    if (several) {
         w.writeAll("stacks on this branch:\n") catch {};
-        for (based.items) |entry| w.print("  stakrr --stack {s} ...\n", .{entry.name}) catch {};
+        while (based.next()) |entry| w.print("  stakrr --stack {s} ...\n", .{entry.name}) catch {};
     } else {
         w.writeAll("stacks in this repository:\n") catch {};
         for (stacks.entries) |entry| w.print("  stakrr --stack {s} ...\n", .{entry.name}) catch {};

@@ -35,6 +35,7 @@ pub const legacy = struct {
     pub const state_ref = namespace ++ "state";
     pub const session_ref = namespace ++ "edit";
     pub const oplog_ref = namespace ++ "oplog";
+    pub const v2_refs = [_][]const u8{ state_ref, session_ref, oplog_ref };
     /// v0.1 refs, reported with cleanup commands but never touched
     pub const v1_refs = [_][]const u8{ namespace ++ "anchor", namespace ++ "tip" };
     pub const v1_prefixes = [_][]const u8{ namespace ++ "layers/", namespace ++ "recovery/" };

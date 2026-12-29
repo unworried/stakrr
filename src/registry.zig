@@ -49,12 +49,25 @@ pub const Index = struct {
     }
 
     /// Stacks built directly on `branch`.
-    pub fn basedOn(self: *const Index, branch: []const u8, out: *std.ArrayList(*const Entry), a: std.mem.Allocator) !void {
-        for (self.entries) |*entry| {
-            const state = entry.state orelse continue;
-            if (eql(state.base_branch.name.bytes, branch)) try out.append(a, entry);
-        }
+    pub fn basedOn(self: *const Index, branch: []const u8) BasedOn {
+        return .{ .entries = self.entries, .branch = branch };
     }
+
+    pub const BasedOn = struct {
+        entries: []const Entry,
+        branch: []const u8,
+        at: usize = 0,
+
+        pub fn next(self: *BasedOn) ?*const Entry {
+            while (self.at < self.entries.len) {
+                const entry = &self.entries[self.at];
+                self.at += 1;
+                const state = entry.state orelse continue;
+                if (eql(state.base_branch.name.bytes, self.branch)) return entry;
+            }
+            return null;
+        }
+    };
 };
 
 pub fn index(parent: *const Git) !Index {
@@ -105,9 +118,8 @@ pub fn resolve(git: *const Git) !layout.StackRefs {
     var idx: ?Index = null;
     defer if (idx) |*value| value.deinit();
     if (branch) |ref| {
-        const short = ref[layout.branch_prefix.len..];
         {
-            var refs = try layout.StackRefs.init(a, short);
+            var refs = try layout.StackRefs.forBranch(a, ref);
             errdefer refs.deinit(a);
             if (try hasStackRefs(git, &refs)) return refs;
             refs.deinit(a);
@@ -119,11 +131,11 @@ pub fn resolve(git: *const Git) !layout.StackRefs {
             defer a.free(name);
             return layout.StackRefs.init(a, name);
         }
-        var based: std.ArrayList(*const Entry) = .empty;
-        defer based.deinit(a);
-        try idx.?.basedOn(ref, &based, a);
-        if (based.items.len == 1) return layout.StackRefs.init(a, based.items[0].name);
-        if (based.items.len > 1) return error.AmbiguousStack;
+        var based = idx.?.basedOn(ref);
+        if (based.next()) |entry| {
+            if (based.next() != null) return error.AmbiguousStack;
+            return layout.StackRefs.init(a, entry.name);
+        }
     }
     if (try sessionOwner(git)) |name| {
         defer a.free(name);
@@ -195,14 +207,12 @@ fn pendingWriter(parent: *const Git, branch: []const u8, except: ?[]const u8, ma
         const raw = blob orelse continue;
         const name = ref.name.bytes[layout.transactions_prefix.len..];
         if (except) |skip| if (eql(name, skip)) continue;
-        const Probe = struct { changes: []const struct { name: []const u8, old: ?[]const u8 = null, new: ?[]const u8 = null } };
-        const parsed = std.json.parseFromSlice(Probe, a, raw, .{ .ignore_unknown_fields = true }) catch continue;
-        for (parsed.value.changes) |change| {
+        for (try @import("ref_transaction.zig").writtenRefs(a, raw)) |written| {
             const hit = switch (match) {
-                .exact => eql(change.name, branch),
-                .conflict => model.conflict(change.name, branch),
+                .exact => eql(written, branch),
+                .conflict => model.conflict(written, branch),
             };
-            if (hit and !sameOid(change.old, change.new)) return try parent.allocator.dupe(u8, name);
+            if (hit) return try parent.allocator.dupe(u8, name);
         }
     }
     return null;
@@ -235,13 +245,11 @@ fn sessionOwner(parent: *const Git) !?[]u8 {
 
 /// v0.2 single-stack state that `stakrr migrate` must move first.
 pub fn hasLegacyState(git: *const Git) !bool {
-    const refs = [_][]const u8{ layout.legacy.state_ref, layout.legacy.session_ref, layout.legacy.oplog_ref };
-    const listed = try git.output(&.{ "for-each-ref", "--format=%(refname)", refs[0], refs[1], refs[2] });
-    defer git.allocator.free(listed);
-    var lines = std.mem.tokenizeScalar(u8, listed, '\n');
-    while (lines.next()) |line| {
-        for (refs) |ref| if (eql(line, ref)) return true;
-    }
+    var names: [layout.legacy.v2_refs.len]types.RefName = undefined;
+    for (layout.legacy.v2_refs, &names) |ref, *name| name.* = try types.RefName.init(ref);
+    var states: [names.len]Git.RefState = undefined;
+    try git.readRefStates(&names, &states);
+    for (states) |state| if (state != .absent) return true;
     return false;
 }
 
@@ -277,12 +285,14 @@ pub fn overview(parent: *const Git) !Overview {
     errdefer idx.deinit();
     const git = parent.withAllocator(idx._arena.allocator());
     const a = git.allocator;
-    const checkouts = try @import("coordination.zig").listCheckouts(&git);
+    const checkouts = (try @import("coordination.zig").listCheckouts(&git)).items;
     const summaries = try a.alloc(Summary, idx.entries.len);
     // Every stack's session and intent ref, then the sessions' phases, read together.
     const names = try a.alloc(types.RefName, 2 * idx.entries.len);
-    for (idx.entries, 0..) |*entry, i| {
+    const works = try a.alloc([]const u8, idx.entries.len);
+    for (idx.entries, works, 0..) |*entry, *work, i| {
         const refs = try layout.StackRefs.init(a, entry.name);
+        work.* = refs.work;
         names[2 * i] = try types.RefName.init(refs.session);
         names[2 * i + 1] = try types.RefName.init(refs.transaction);
     }
@@ -293,11 +303,10 @@ pub fn overview(parent: *const Git) !Overview {
         try sessions.append(a, .{ .name = names[2 * i], .oid = states[2 * i].direct });
     const phases = try readFiles(&git, sessions.items, "session.json");
     var next_session: usize = 0;
-    for (idx.entries, summaries, 0..) |*entry, *out, i| {
+    for (idx.entries, summaries, works, 0..) |*entry, *out, work, i| {
         const layers: []const model.Layer = if (entry.state) |state| state.layers else &.{};
         const layer_names = try a.alloc([]const u8, layers.len);
         for (layers, layer_names) |layer, *name| name.* = layer.branch.name.bytes;
-        const work = try std.fmt.allocPrint(a, layout.branch_prefix ++ "{s}", .{entry.name});
         var worktrees: std.ArrayList([]const u8) = .empty;
         for (checkouts) |checkout| {
             const checked = checkout.branch orelse continue;
@@ -338,11 +347,6 @@ fn sessionPhase(a: std.mem.Allocator, json: []const u8) []const u8 {
     const Probe = struct { phase: []const u8 };
     const parsed = std.json.parseFromSlice(Probe, a, json, .{ .ignore_unknown_fields = true }) catch return "invalid";
     return parsed.value.phase;
-}
-
-fn sameOid(a: ?[]const u8, b: ?[]const u8) bool {
-    if (a == null or b == null) return a == null and b == null;
-    return eql(a.?, b.?);
 }
 
 fn eql(a: []const u8, b: []const u8) bool {

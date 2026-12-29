@@ -149,7 +149,7 @@ pub fn loadMetadata(git: *const Git, oid: []const u8) !Loaded {
     _ = types.BranchRef.init(w.origin) catch return error.InvalidEditSession;
     for ([_][]const u8{ w.owner, w.origin_path, w.workspace }) |value| if (!std.fs.path.isAbsolute(value)) return error.InvalidEditSession;
     if (w.workspace_owner) |value| if (!std.fs.path.isAbsolute(value)) return error.InvalidEditSession;
-    const common = try git.path(&.{ "rev-parse", "--path-format=absolute", "--git-common-dir" });
+    const common = try git.commonDir();
     const expected_path = try std.fs.path.join(a, &.{ common, "stakrr-workspaces", w.id });
     if (!std.mem.eql(u8, expected_path, w.workspace)) return error.InvalidEditSession;
     if (w.detached_oid) |value| _ = git.parseOid(value) catch return error.InvalidEditSession;

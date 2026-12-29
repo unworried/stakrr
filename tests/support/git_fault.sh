@@ -10,9 +10,20 @@ if [ "${STAKRR_TEST_OLD_MERGE_TREE:-}" = 1 ]; then
     done
 fi
 # Attempt a competing symbolic-ref write during the client's post-prepare
-# validation. The named ref must remain locked until commit or abort.
-if [ "${1:-}" = symbolic-ref ] && [ -n "${STAKRR_TEST_LOCK_REF:-}" ] &&
-   [ "${4:-}" = "$STAKRR_TEST_LOCK_REF" ]; then
+# validation (a ref read naming the ref). The named ref must remain locked
+# until commit or abort.
+lock_probe=false
+if [ -n "${STAKRR_TEST_LOCK_REF:-}" ]; then
+    case "${1:-}" in
+        symbolic-ref) [ "${4:-}" = "$STAKRR_TEST_LOCK_REF" ] && lock_probe=true ;;
+        for-each-ref)
+            for arg do
+                [ "$arg" = "$STAKRR_TEST_LOCK_REF" ] && lock_probe=true
+            done
+            ;;
+    esac
+fi
+if [ "$lock_probe" = true ]; then
     lock_path=$("$STAKRR_TEST_GIT" rev-parse --git-path "$STAKRR_TEST_LOCK_REF.lock") || exit $?
     if [ -f "$lock_path" ]; then
         "$STAKRR_TEST_GIT" symbolic-ref "$STAKRR_TEST_LOCK_REF" refs/heads/victim >/dev/null 2>&1

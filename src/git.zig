@@ -555,13 +555,9 @@ pub const Git = struct {
             try request.print(self.allocator, "{s}\n", .{oid});
         }
         const raw = try self.inputOutputRaw(&.{ "cat-file", "--batch-check=%(objecttype)" }, request.items);
-        var lines = std.mem.splitScalar(u8, raw, '\n');
-        for (kinds) |*kind| {
-            const line = lines.next() orelse return error.InvalidGitOutput;
-            // `<oid> missing` carries a space; a type never does
-            if (std.mem.indexOfScalar(u8, line, ' ') == null) kind.* = line;
-        }
-        if (!std.mem.eql(u8, lines.rest(), "")) return error.InvalidGitOutput;
+        var answers: BatchCheck = .{ .lines = std.mem.splitScalar(u8, raw, '\n') };
+        for (kinds) |*kind| kind.* = try answers.next();
+        try answers.finish();
         return kinds;
     }
 
@@ -576,17 +572,31 @@ pub const Git = struct {
         if (request.items.len == 0) return;
         const raw = try self.inputOutputRaw(&.{ "cat-file", "--batch-check=%(objectname)" }, request.items);
         defer self.allocator.free(raw);
-        var lines = std.mem.splitScalar(u8, raw, '\n');
+        var answers: BatchCheck = .{ .lines = std.mem.splitScalar(u8, raw, '\n') };
         const format = try self.objectFormat();
         for (oids, out) |maybe, *commit| {
             if (maybe == null) continue;
-            const line = lines.next() orelse return error.InvalidGitOutput;
-            // `<spec> missing` and `<spec> ambiguous` carry a space
-            if (std.mem.indexOfScalar(u8, line, ' ') != null) continue;
+            const line = try answers.next() orelse continue;
             commit.* = Oid.init(format, line) catch return error.InvalidGitOutput;
         }
-        if (!std.mem.eql(u8, lines.rest(), "")) return error.InvalidGitOutput;
+        try answers.finish();
     }
+
+    /// The answers of `cat-file --batch-check`, one line per request.
+    const BatchCheck = struct {
+        lines: std.mem.SplitIterator(u8, .scalar),
+
+        /// null when Git reports the spec missing or ambiguous: those
+        /// lines carry a space, and the requested fields never do.
+        fn next(self: *BatchCheck) !?[]const u8 {
+            const line = self.lines.next() orelse return error.InvalidGitOutput;
+            return if (std.mem.indexOfScalar(u8, line, ' ') == null) line else null;
+        }
+
+        fn finish(self: *BatchCheck) !void {
+            if (self.lines.rest().len != 0) return error.InvalidGitOutput;
+        }
+    };
 
     /// check whether a is an ancestor of b
     pub fn isAncestor(
@@ -798,6 +808,7 @@ pub const Git = struct {
     /// Read several objects in one process; a missing object is null.
     /// Specs are object names such as `<oid>` or `<oid>:<path>`.
     pub fn readObjects(self: *const Git, specs: []const []const u8) !Blobs {
+        if (specs.len == 0) return .{ .raw = try self.allocator.alloc(u8, 0), .objects = try self.allocator.alloc(?Blobs.Object, 0) };
         var request: std.ArrayList(u8) = .empty;
         defer request.deinit(self.allocator);
         for (specs) |spec| {
