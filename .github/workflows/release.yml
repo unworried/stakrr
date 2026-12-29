@@ -122,6 +122,20 @@ jobs:
             "stakrr-${GITHUB_REF_NAME}-${TARGET}.tar.gz" \
             -C stage stakrr LICENSE
 
+      - name: Smoke-test native archive
+        if: >-
+          (runner.arch == 'X64' && startsWith(matrix.target, 'x86_64-')) ||
+          (runner.arch == 'ARM64' && startsWith(matrix.target, 'aarch64-'))
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          mkdir smoke
+          tar -xzf "stakrr-${GITHUB_REF_NAME}-${TARGET}.tar.gz" -C smoke
+          actual=$(./smoke/stakrr version)
+          echo "$actual"
+          [[ "$actual" == "stakrr ${GITHUB_REF_NAME#v}" ]]
+          ./smoke/stakrr --help
+
       - uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.target }}
