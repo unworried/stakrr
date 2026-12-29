@@ -5,15 +5,17 @@ const git_mod = @import("git.zig");
 const Git = git_mod.Git;
 const coordination = @import("coordination.zig");
 const layout = @import("layout.zig");
+const registry = @import("registry.zig");
+const journal = @import("ref_transaction.zig");
 
 /// Domain errors raised by stack operations. Every member needs a
 /// user-facing message in main.zig; a test there enforces it.
-pub const Error = git_mod.Error || coordination.Error || error{
+pub const Error = git_mod.Error || coordination.Error || registry.Error || error{
     AlreadyInitialized,
     NotInitialized,
-    ExistingStackRefs,
-    ReservedBranchNamespace,
     BaseEqualsWork,
+    InitStackMismatch,
+    ReservedBranchNamespace,
     BaseNotFound,
     BaseNotAncestor,
     MergeCommitsUnsupported,
@@ -21,10 +23,15 @@ pub const Error = git_mod.Error || coordination.Error || error{
     UnsupportedManifestVersion,
     InvalidStack,
     InvalidLayerBoundary,
+    InvalidLayerPrefix,
     NotOnWorkBranch,
     InvalidLayerName,
     LayerExists,
     LayerCheckedOut,
+    LayerIsOtherBase,
+    BranchExists,
+    BranchInOtherStack,
+    StackNameConflict,
     EmptyCut,
     InvalidCutBoundary,
     CutOutsideWork,
@@ -36,6 +43,7 @@ pub const Error = git_mod.Error || coordination.Error || error{
 const model = @import("stack_state.zig");
 const store = @import("state_store.zig");
 const operations = @import("operation.zig");
+const mutation_mod = @import("mutation.zig");
 pub const StackState = model.StackState;
 pub const Config = struct { base_ref: BranchRef, work_ref: BranchRef, anchor_oid: []const u8 };
 pub const Layer = struct {
@@ -72,7 +80,6 @@ pub const Issue = struct {
         invalid_ancestry,
         merge_history,
         invalid_boundary,
-        unexpected_layer,
         pending_publication,
         invalid_manifest,
         unsupported_manifest,
@@ -80,6 +87,8 @@ pub const Issue = struct {
 };
 /// Read-only evidence. Null means unavailable, never an inferred zero/false.
 pub const StackObservation = struct {
+    /// the stack's name: its work branch's short name
+    stack: []const u8 = "",
     manifest_oid: ?[]const u8 = null,
     state: ?StackState = null,
     base_oid: ?[]const u8 = null,
@@ -87,7 +96,6 @@ pub const StackObservation = struct {
     base_moved: ?bool = null,
     unstacked_commits: ?usize = null,
     layers: []const ObservedLayer = &.{},
-    worktrees: ?[]const u8 = null,
     issues: []const Issue = &.{},
     _arena: std.heap.ArenaAllocator,
     pub const ObservedLayer = struct {
@@ -103,19 +111,29 @@ pub const StackObservation = struct {
     }
 };
 
+/// Observe the stack selected for this invocation (see registry.resolve).
 pub fn observe(parent: *const Git) !StackObservation {
+    try parent.ensureWorkTree();
+    var refs = try registry.resolve(parent);
+    defer refs.deinit(parent.allocator);
+    return observeStack(parent, &refs);
+}
+
+pub fn observeStack(parent: *const Git, refs: *const layout.StackRefs) !StackObservation {
     try parent.ensureWorkTree();
     var arena: std.heap.ArenaAllocator = .init(parent.allocator);
     errdefer arena.deinit();
     const git = parent.withAllocator(arena.allocator());
     const a = git.allocator;
-    var result: StackObservation = .{ ._arena = undefined };
+    var result: StackObservation = .{ .stack = try a.dupe(u8, refs.name), ._arena = undefined };
     var issues: std.ArrayList(Issue) = .empty;
-    git.requireNoPendingTransaction() catch |err| switch (err) {
-        error.RefTransactionPending => try issues.append(a, .{ .kind = .pending_publication, .ref_name = layout.transaction_ref }),
-        else => return err,
-    };
-    const loaded = loadObserved(&git, &result) catch |err| switch (err) {
+    for ([_][]const u8{ layout.transaction_ref, refs.transaction }) |intent| {
+        journal.requirePublished(&git, intent) catch |err| switch (err) {
+            error.RefTransactionPending => try issues.append(a, .{ .kind = .pending_publication, .ref_name = try a.dupe(u8, intent) }),
+            else => return err,
+        };
+    }
+    const loaded = loadObserved(&git, refs, &result) catch |err| switch (err) {
         error.NotInitialized => {
             if (issues.items.len == 0) return err;
             result.issues = issues.items;
@@ -127,7 +145,7 @@ pub fn observe(parent: *const Git) !StackObservation {
                 error.UnsupportedManifestVersion => .unsupported_manifest,
                 error.SymbolicRef => .symbolic_ref,
                 else => .invalid_manifest,
-            }, .ref_name = layout.state_ref });
+            }, .ref_name = try a.dupe(u8, refs.manifest) });
             result.issues = issues.items;
             result._arena = arena;
             return result;
@@ -149,30 +167,6 @@ pub fn observe(parent: *const Git) !StackObservation {
         if (out.branch_oid) |oid| out.stale = !std.mem.eql(u8, oid, out.recorded_boundary_oid);
     }
     result.layers = layers;
-    const namespace_root = "refs/heads/stakrr";
-    const root = git.readDirectRefAlloc(try RefName.init(namespace_root)) catch |err| switch (err) {
-        error.SymbolicRef => blk: {
-            try issues.append(a, .{ .kind = .symbolic_ref, .ref_name = namespace_root });
-            break :blk null;
-        },
-        else => return err,
-    };
-    if (root != null) try issues.append(a, .{ .kind = .unexpected_layer, .ref_name = namespace_root });
-    const listed = git.listDirectRefs(layout.layer_prefix) catch |err| switch (err) {
-        error.SymbolicRef => blk: {
-            try issues.append(a, .{ .kind = .symbolic_ref, .ref_name = layout.layer_prefix });
-            break :blk null;
-        },
-        else => return err,
-    };
-    if (listed) |refs| for (refs.refs) |ref| {
-        var declared = false;
-        for (layers) |layer| if (std.mem.eql(u8, layer.branch, ref.name.bytes)) {
-            declared = true;
-            break;
-        };
-        if (!declared) try issues.append(a, .{ .kind = .unexpected_layer, .ref_name = ref.name.bytes });
-    };
     if (result.work_oid) |work| {
         const ancestor = git.isAncestor(state.anchor_oid.hex(), work) catch |err| switch (err) {
             error.GitFailed => false,
@@ -203,15 +197,16 @@ pub fn observe(parent: *const Git) !StackObservation {
             }
         }
     }
-    result.worktrees = try git.outputRaw(&.{ "worktree", "list", "--porcelain", "-z" });
     result.issues = issues.items;
     result._arena = arena;
     return result;
 }
-fn loadObserved(git: *const Git, result: *StackObservation) !store.Loaded {
-    const oid = try store.identity(git);
+fn loadObserved(git: *const Git, refs: *const layout.StackRefs, result: *StackObservation) !store.Loaded {
+    const oid = try store.identity(git, refs);
     result.manifest_oid = oid;
-    return .{ .oid = oid, .state = try store.loadAt(git, oid) };
+    const state = try store.loadAt(git, oid);
+    try store.requireOwner(refs, state.value);
+    return .{ .oid = oid, .state = state };
 }
 fn observedBranch(git: *const Git, name: []const u8, issues: *std.ArrayList(Issue)) !?[]const u8 {
     const oid = git.branchCommitAlloc(try BranchRef.init(name)) catch |err| switch (err) {
@@ -227,8 +222,17 @@ fn observedBranch(git: *const Git, name: []const u8, issues: *std.ArrayList(Issu
     };
     return oid;
 }
+
+/// Strict view of the stack selected for this invocation.
 pub fn inspect(parent: *const Git) !Snapshot {
-    var view = try observe(parent);
+    try parent.ensureWorkTree();
+    var refs = try registry.resolve(parent);
+    defer refs.deinit(parent.allocator);
+    return inspectStack(parent, &refs);
+}
+
+pub fn inspectStack(parent: *const Git, refs: *const layout.StackRefs) !Snapshot {
+    var view = try observeStack(parent, refs);
     errdefer view.deinit();
     for (view.issues) |issue| switch (issue.kind) {
         .pending_publication => return error.RefTransactionPending,
@@ -246,28 +250,43 @@ pub fn inspect(parent: *const Git) !Snapshot {
     return .{ .state = state, .manifest_oid = view.manifest_oid.?, .config = .{ .base_ref = state.base_branch, .work_ref = state.work_branch, .anchor_oid = try a.dupe(u8, state.anchor_oid.hex()) }, .layers = layers, .work_oid = view.work_oid.?, .unstacked_commits = view.unstacked_commits.?, .base_moved = view.base_moved.?, ._arena = view._arena };
 }
 
+pub const InitOptions = struct {
+    base: []const u8,
+    /// layer branch prefix; `stakrr.prefix`, then `stakrr/`, when null
+    prefix: ?[]const u8 = null,
+};
+
 pub fn initStack(original: *const Git, base_name: []const u8) !void {
-    var mutation = try @import("mutation.zig").begin(original, .stack);
+    return initStackWith(original, .{ .base = base_name });
+}
+
+/// Adopt the current branch as a new stack's rolling work on top of `base`.
+pub fn initStackWith(original: *const Git, options: InitOptions) !void {
+    var mutation = try mutation_mod.begin(original, .init);
     defer mutation.deinit();
     const git = mutation.repo();
     const a = git.allocator;
-    const existing = try git.readDirectRefAlloc(try RefName.init(layout.state_ref));
+    const refs = mutation.stackRefs();
+    const existing = try git.readDirectRefAlloc(try RefName.init(refs.manifest));
     defer if (existing) |oid| a.free(oid);
     if (existing != null) return error.AlreadyInitialized;
-    const root = try git.readDirectRefAlloc(try RefName.init("refs/heads/stakrr"));
-    defer if (root) |oid| a.free(oid);
-    if (root != null) return error.ExistingStackRefs;
-    var listed = try git.listDirectRefs(layout.layer_prefix);
-    defer listed.deinit(a);
-    if (listed.refs.len != 0) return error.ExistingStackRefs;
-    const work = try git.currentBranchAlloc();
-    defer a.free(work);
-    const base = if (std.mem.startsWith(u8, base_name, layout.branch_prefix)) try a.dupe(u8, base_name) else try std.fmt.allocPrint(a, layout.branch_prefix ++ "{s}", .{base_name});
+    const configured = if (options.prefix == null) try git.configGetEffective("stakrr.prefix") else null;
+    defer if (configured) |value| a.free(value);
+    const prefix = options.prefix orelse configured orelse layout.default_layer_prefix;
+    if (!model.validPrefix(prefix)) return error.InvalidLayerPrefix;
+    const work = refs.work;
+    const base = if (std.mem.startsWith(u8, options.base, layout.branch_prefix)) try a.dupe(u8, options.base) else try std.fmt.allocPrint(a, layout.branch_prefix ++ "{s}", .{options.base});
     defer a.free(base);
     if (std.mem.eql(u8, base, work)) return error.BaseEqualsWork;
-    if (model.conflict(base, "refs/heads/stakrr") or model.conflict(work, "refs/heads/stakrr")) return error.ReservedBranchNamespace;
+    if (model.blocksLayerPrefix(prefix, base) or model.blocksLayerPrefix(prefix, work)) return error.ReservedBranchNamespace;
     const base_ref = try BranchRef.init(base);
     const work_ref = try BranchRef.init(work);
+    {
+        var stacks = try registry.index(git);
+        defer stacks.deinit();
+        if (stacks.owner(work)) |_| return error.BranchInOtherStack;
+        if (stacks.conflicting(work, refs.name)) |_| return error.StackNameConflict;
+    }
     const base_oid = (try git.readDirectRefAlloc(base_ref.name)) orelse return error.BaseNotFound;
     defer a.free(base_oid);
     const work_oid = try git.branchCommitAlloc(work_ref);
@@ -276,9 +295,9 @@ pub fn initStack(original: *const Git, base_name: []const u8) !void {
     var history = try git.history(base_oid, work_oid);
     defer history.deinit(a);
     if (!history.linear) return error.MergeCommitsUnsupported;
-    const oid = try store.create(git, .{ .base_branch = base_ref, .work_branch = work_ref, .anchor_oid = try git.parseOid(base_oid), .layers = &.{} });
+    const oid = try store.create(git, .{ .base_branch = base_ref, .work_branch = work_ref, .layer_prefix = prefix, .anchor_oid = try git.parseOid(base_oid), .layers = &.{} });
     defer a.free(oid);
-    try mutation.publish(.{ .message = "stakrr: init", .updates = &.{ try git.verifyRef(base, base_oid), try git.verifyRef(work, work_oid), try git.createRef(layout.state_ref, oid) } });
+    try mutation.publish(.{ .message = "stakrr: init", .updates = &.{ try git.verifyRef(base, base_oid), try git.verifyRef(work, work_oid), try git.createRef(refs.manifest, oid) } });
 }
 
 /// carve the next stack layer out of the linear rolling branch
@@ -288,29 +307,36 @@ pub fn cut(
     name: []const u8,
     revision: ?[]const u8,
 ) !void {
-    var mutation = try @import("mutation.zig").begin(original_git, .stack);
+    const branch = try cutLayer(original_git, name, revision);
+    original_git.allocator.free(branch);
+}
+
+/// `cut`, returning the new layer's full branch ref owned by the caller.
+pub fn cutLayer(
+    original_git: *const Git,
+    name: []const u8,
+    revision: ?[]const u8,
+) ![]u8 {
+    var mutation = try mutation_mod.begin(original_git, .stack);
     defer mutation.deinit();
     const git = mutation.repo();
     const allocator = git.allocator;
+    const refs = mutation.stackRefs();
 
     // validate the name before inspecting the stack
-    if (name.len == 0 or name[0] == '-')
+    if (name.len == 0 or name[0] == '-' or !validCutName(name))
         return error.InvalidLayerName;
 
-    const new_ref = try std.fmt.allocPrint(
-        allocator,
-        layout.layer_prefix ++ "{s}",
-        .{name},
-    );
-    defer allocator.free(new_ref);
+    var snapshot = try inspectStack(git, refs);
+    defer snapshot.deinit();
 
+    const new_ref = try model.layerBranch(allocator, snapshot.state.layer_prefix, name);
+    defer allocator.free(new_ref);
+    _ = BranchRef.init(new_ref) catch return error.InvalidLayerName;
     git.checkRefFormat(new_ref) catch |err| switch (err) {
         error.InvalidRefName => return error.InvalidLayerName,
         else => return err,
     };
-
-    var snapshot = try inspect(git);
-    defer snapshot.deinit();
 
     var current_branch = try git.currentBranch();
     defer current_branch.deinit(allocator);
@@ -324,6 +350,18 @@ pub fn cut(
         if (model.conflict(layer.ref_name, new_ref))
             return error.LayerExists;
     }
+    if (model.conflict(new_ref, snapshot.config.work_ref.name.bytes) or model.conflict(new_ref, snapshot.config.base_ref.name.bytes))
+        return error.LayerExists;
+    {
+        var stacks = try registry.index(git);
+        defer stacks.deinit();
+        if (stacks.conflicting(new_ref, refs.name)) |_| return error.BranchInOtherStack;
+    }
+    if (try registry.pendingConflict(git, new_ref, refs.name)) |owner| {
+        allocator.free(owner);
+        return error.BranchInOtherStack;
+    }
+    try requireBranchFree(git, new_ref);
 
     const target = if (revision) |rev|
         try git.resolveCommitAlloc(rev)
@@ -360,46 +398,95 @@ pub fn cut(
     defer allocator.free(oid);
     var updates: std.ArrayList(Git.RefUpdate) = .empty;
     defer updates.deinit(allocator);
-    try updates.appendSlice(allocator, &.{ try git.updateRef(layout.state_ref, snapshot.manifest_oid, oid), try git.verifyRef(snapshot.config.work_ref.name.bytes, snapshot.work_oid), try git.createRef(new_ref, target) });
+    try updates.appendSlice(allocator, &.{ try git.updateRef(refs.manifest, snapshot.manifest_oid, oid), try git.verifyRef(snapshot.config.work_ref.name.bytes, snapshot.work_oid), try git.createRef(new_ref, target) });
     for (snapshot.layers) |layer| try updates.append(allocator, try git.verifyRef(layer.ref_name, layer.branch_oid));
     try mutation.publish(.{ .message = "stakrr: cut", .updates = updates.items });
+    return original_git.allocator.dupe(u8, new_ref);
+}
+
+/// Cut names follow branch-name rules on their own, before any prefix applies.
+fn validCutName(name: []const u8) bool {
+    var buf: [512]u8 = undefined;
+    const probe = std.fmt.bufPrint(&buf, layout.branch_prefix ++ "x/{s}", .{name}) catch return false;
+    _ = BranchRef.init(probe) catch return false;
+    return true;
+}
+
+/// The prefix is not reserved, so a new layer must not collide with any
+/// existing branch, including Git's file/directory rule for ref paths.
+fn requireBranchFree(git: *const Git, ref: []const u8) !void {
+    if (try refPresent(git, ref)) return error.BranchExists;
+    var start = layout.branch_prefix.len;
+    while (std.mem.indexOfScalarPos(u8, ref, start, '/')) |slash| : (start = slash + 1) {
+        if (try refPresent(git, ref[0..slash])) return error.BranchExists;
+    }
+    const children = try std.fmt.allocPrint(git.allocator, "{s}/", .{ref});
+    defer git.allocator.free(children);
+    var listed = git.listDirectRefs(children) catch |err| switch (err) {
+        error.SymbolicRef => return error.BranchExists,
+        else => return err,
+    };
+    defer listed.deinit(git.allocator);
+    if (listed.refs.len != 0) return error.BranchExists;
+}
+
+fn refPresent(git: *const Git, ref: []const u8) !bool {
+    const value = git.readDirectRef(try RefName.init(ref)) catch |err| switch (err) {
+        error.SymbolicRef => return true,
+        else => return err,
+    };
+    return value != null;
 }
 
 pub const ResetResult = struct { deleted_layers: usize, kept_layers: usize };
 pub const ResetOptions = struct { delete_layers: bool = false };
-/// Archive all roots before deleting state.
+/// Archive all roots before deleting state. Only the stack's own manifest
+/// layers are touched; a corrupt manifest is archived and its branches kept.
 pub fn reset(original: *const Git, options: ResetOptions) !ResetResult {
     var arena: std.heap.ArenaAllocator = .init(original.allocator);
     defer arena.deinit();
     const scoped = original.withAllocator(arena.allocator());
-    var mutation = try @import("mutation.zig").begin(&scoped, .stack);
+    // Deleting layers can remove another stack's base, so it excludes inits.
+    var mutation = try mutation_mod.begin(&scoped, if (options.delete_layers) .claim else .stack);
     defer mutation.deinit();
     const git = mutation.repo();
-    const state = try git.readDirectRefAlloc(try RefName.init(layout.state_ref));
-    const layers = try git.listDirectRefs(layout.layer_prefix);
-    if (state == null and layers.refs.len == 0) {
+    const refs = mutation.stackRefs();
+    const state = (try git.readDirectRefAlloc(try RefName.init(refs.manifest))) orelse {
         if (mutation.recovered) return .{ .deleted_layers = 0, .kept_layers = 0 };
         return error.NotInitialized;
-    }
+    };
+    const decoded: ?StackState = blk: {
+        const owned = store.loadAt(git, state) catch |err| switch (err) {
+            error.InvalidManifest, error.UnsupportedManifestVersion => break :blk null,
+            else => return err,
+        };
+        store.requireOwner(refs, owned.value) catch break :blk null;
+        break :blk owned.value;
+    };
     var updates: std.ArrayList(Git.RefUpdate) = .empty;
     var rescue: std.ArrayList([]const u8) = .empty;
     var moves: std.ArrayList(operations.Move) = .empty;
-    if (state) |oid| {
-        try updates.append(git.allocator, try git.deleteRef(layout.state_ref, oid));
-        try rescue.append(git.allocator, oid);
-    }
-    for (layers.refs) |ref| {
-        try rescue.append(git.allocator, try ref.oid.dupeHex(git.allocator));
-        if (options.delete_layers) {
-            try updates.append(git.allocator, ref.delete());
-            try moves.append(git.allocator, .{ .name = ref.name.bytes, .before = try ref.oid.dupeHex(git.allocator), .after = null });
-        }
-    }
-    const old = try git.readDirectRefAlloc(try RefName.init(layout.oplog_ref));
+    try updates.append(git.allocator, try git.deleteRef(refs.manifest, state));
+    try rescue.append(git.allocator, state);
+    var stacks = try registry.index(git);
+    defer stacks.deinit();
+    var present: usize = 0;
+    if (decoded) |value| for (value.layers) |layer| {
+        const oid = (try git.readDirectRef(layer.branch.name)) orelse continue;
+        present += 1;
+        try rescue.append(git.allocator, try oid.dupeHex(git.allocator));
+        if (!options.delete_layers) continue;
+        var based: std.ArrayList(*const registry.Entry) = .empty;
+        try stacks.basedOn(layer.branch.name.bytes, &based, git.allocator);
+        for (based.items) |entry| if (!std.mem.eql(u8, entry.name, refs.name)) return error.LayerIsOtherBase;
+        try updates.append(git.allocator, (Git.ExpectedRef{ .name = layer.branch.name, .oid = oid }).delete());
+        try moves.append(git.allocator, .{ .name = layer.branch.name.bytes, .before = try oid.dupeHex(git.allocator), .after = null });
+    };
+    const old = try git.readDirectRefAlloc(try RefName.init(refs.oplog));
     const archive = try operations.create(git, .{ .kind = .reset, .before_manifest = state, .after_manifest = null, .moves = moves.items, .rescue = rescue.items, .previous = old }, null);
-    try updates.append(git.allocator, try operations.update(git, old, archive));
+    try updates.append(git.allocator, try operations.update(git, refs.oplog, old, archive));
     try mutation.publish(.{ .message = "stakrr: reset", .updates = updates.items });
-    return .{ .deleted_layers = if (options.delete_layers) layers.refs.len else 0, .kept_layers = if (options.delete_layers) 0 else layers.refs.len };
+    return .{ .deleted_layers = if (options.delete_layers) present else 0, .kept_layers = if (options.delete_layers) 0 else present };
 }
 
 pub const Direction = enum { up, down };
@@ -414,10 +501,10 @@ fn navigationRef(snapshot: *const Snapshot, index: usize) []const u8 {
 
 /// Returns false when already at the requested end of the stack.
 pub fn navigate(original_git: *const Git, direction: Direction) !bool {
-    var mutation = try @import("mutation.zig").begin(original_git, .stack);
+    var mutation = try mutation_mod.begin(original_git, .stack);
     defer mutation.deinit();
     const git = mutation.repo();
-    var snapshot = try inspect(git);
+    var snapshot = try inspectStack(git, mutation.stackRefs());
     defer snapshot.deinit();
 
     var current_branch = try git.currentBranch();
@@ -439,18 +526,25 @@ pub fn navigate(original_git: *const Git, direction: Direction) !bool {
     return true;
 }
 
-/// Switch to a layer's branch by its short name. Commits made there are picked
-/// up by the next restack.
+/// Switch to a layer's branch by its cut name or short branch name. Commits
+/// made there are picked up by the next restack.
 pub fn go(original_git: *const Git, name: []const u8) !void {
-    var mutation = try @import("mutation.zig").begin(original_git, .stack);
+    var mutation = try mutation_mod.begin(original_git, .stack);
     defer mutation.deinit();
     const git = mutation.repo();
-    var snapshot = try inspect(git);
+    var snapshot = try inspectStack(git, mutation.stackRefs());
     defer snapshot.deinit();
-    for (snapshot.layers) |layer| {
-        const short = layout.layerName(layer.ref_name) orelse continue;
-        if (!std.mem.eql(u8, short, name)) continue;
-        return mutation.switchBranch(try BranchRef.init(layer.ref_name));
+    const index = findLayer(snapshot.state, snapshot.layers, name) orelse return error.UnknownCut;
+    return mutation.switchBranch(try BranchRef.init(snapshot.layers[index].ref_name));
+}
+
+/// The layer whose cut name or short branch name is `name`.
+pub fn findLayer(state: StackState, layers: []const Layer, name: []const u8) ?usize {
+    for (layers, 0..) |layer, i| {
+        if (state.layerName(layer.ref_name)) |short| if (std.mem.eql(u8, short, name)) return i;
     }
-    return error.UnknownCut;
+    for (layers, 0..) |layer, i| {
+        if (std.mem.eql(u8, layout.shortBranch(layer.ref_name), name)) return i;
+    }
+    return null;
 }

@@ -7,6 +7,7 @@ const layout = stakrr.layout;
 const cli = @import("support/cli.zig");
 const Repo = @import("support/repo.zig").Repo;
 const fixture = @import("support/edit_fixture.zig");
+const stack_refs = @import("support/stack_refs.zig");
 
 fn inject(repo: *const Repo, command: []const u8, fault: []const u8) !void {
     try repo.env.put("STAKRR_TEST_FAULT", fault);
@@ -49,7 +50,7 @@ test "named replay, workspace, checkout and archival boundaries resume exactly o
             try fixture.valid(&repo);
             try repo.expectOutput(&.{ "symbolic-ref", "HEAD" }, "refs/heads/work");
             try repo.expectOutput(&.{ "log", "--format=%s", "--reverse", "main..work" }, "models\ncorrection\napi\ndelete obsolete\nrolling");
-            try repo.expectNoRef(layout.transaction_ref);
+            try repo.expectNoRef(stack_refs.transaction);
         }
     }
 }
@@ -67,7 +68,7 @@ test "named abort restoration and archival boundaries retain edited commits" {
             const fault = try std.fmt.allocPrint(testing.allocator, "{s}:{s}", .{ side, boundary });
             defer testing.allocator.free(fault);
             try inject(&repo, "abort", fault);
-            if (try repo.hasRef(layout.session_ref)) {
+            if (try repo.hasRef(stack_refs.session)) {
                 try cli.expectSuccess(&repo, &.{"abort"});
             } else try cli.expectSuccess(&repo, &.{"continue"}); // finish pending archive intent
             try repo.expectRef("refs/heads/stakrr/models", recorded);
@@ -118,7 +119,7 @@ fn replaceCheckpoint(repo: *const Repo, value: std.json.Value) !void {
         };
     };
     const oid = try git.commitTree(try git.writeTree(entries.items), &.{}, "test corrupt progress");
-    try git.exec(&.{ "update-ref", layout.session_ref, oid });
+    try git.exec(&.{ "update-ref", stack_refs.session, oid });
 }
 
 test "malformed progress, invalid IDs and altered replay plans refuse before mutation" {
@@ -126,7 +127,7 @@ test "malformed progress, invalid IDs and altered replay plans refuse before mut
         var repo = try Repo.init();
         defer repo.deinit();
         try paused(&repo);
-        const oid = (try repo.readRef(layout.session_ref)).?;
+        const oid = (try repo.readRef(stack_refs.session)).?;
         defer testing.allocator.free(oid);
         const raw = try fixture.checkpointJson(&repo, oid);
         defer testing.allocator.free(raw);
@@ -186,7 +187,7 @@ test "corrupt checkpoints archive without interpreting them and retain raw objec
         const git = repo.git.withAllocator(arena.allocator());
         const blob = try git.writeBlob("corrupt progress");
         const oid = if (std.mem.eql(u8, kind, "blob")) blob else try git.commitTree(try git.writeTree(&.{.{ .name = "session.json", .oid = blob }}), &.{}, "corrupt session");
-        try git.exec(&.{ "update-ref", layout.session_ref, oid });
+        try git.exec(&.{ "update-ref", stack_refs.session, oid });
         try edit.run(&repo.git, .quit);
         try repo.exec(&.{ "reflog", "expire", "--expire=now", "--all" });
         try repo.exec(&.{ "gc", "--prune=now" });
@@ -204,7 +205,7 @@ test "branch occupancy or dirty invocation at final publication retains replay f
         try fixture.correctModels(&repo);
         try cli.installFaultShim(&repo);
         try inject(&repo, "restack", "after:publishing:1");
-        const manifest = (try repo.readRef(layout.state_ref)).?;
+        const manifest = (try repo.readRef(stack_refs.manifest)).?;
         defer testing.allocator.free(manifest);
         if (dirty) {
             try repo.write("precious", "user work\n");
@@ -217,7 +218,7 @@ test "branch occupancy or dirty invocation at final publication retains replay f
             try testing.expectError(error.BranchOccupied, edit.run(&repo.git, .continue_edit));
             try other.exec(&.{ "switch", "--quiet", "--detach" });
         }
-        try repo.expectRef(layout.state_ref, manifest);
+        try repo.expectRef(stack_refs.manifest, manifest);
         try cli.expectSuccess(&repo, &.{"continue"});
         try fixture.valid(&repo);
     }
@@ -245,7 +246,7 @@ test "operation log shows completed records and active checkpoints after restart
     var repo = try Repo.init();
     defer repo.deinit();
     try paused(&repo);
-    const raw = try fixture.checkpointJson(&repo, layout.session_ref);
+    const raw = try fixture.checkpointJson(&repo, stack_refs.session);
     defer testing.allocator.free(raw);
     var metadata = try std.json.parseFromSlice(std.json.Value, testing.allocator, raw, .{});
     defer metadata.deinit();

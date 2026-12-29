@@ -6,9 +6,10 @@ const layout = stakrr.layout;
 const Repo = @import("support/repo.zig").Repo;
 const fixture = @import("support/edit_fixture.zig");
 const cli = @import("support/cli.zig");
+const stack_refs = @import("support/stack_refs.zig");
 
 fn positions(repo: *const Repo) ![]u8 {
-    return repo.git.output(&.{ "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/", layout.state_ref });
+    return repo.git.output(&.{ "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/", stack_refs.manifest });
 }
 
 fn stage(repo: *const Repo, path: []const u8, data: []const u8) !void {
@@ -158,7 +159,7 @@ test "a conflicting fix changes nothing" {
 
     try expectUnchanged(&repo, before);
     try repo.expectOutput(&.{ "status", "--porcelain" }, "M  model");
-    try repo.expectNoRef(layout.oplog_ref);
+    try repo.expectNoRef(stack_refs.oplog);
 }
 
 test "fix refuses without staged changes, a layer, or the work branch" {

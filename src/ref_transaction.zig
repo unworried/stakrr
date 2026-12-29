@@ -10,7 +10,6 @@ const Mutation = mutation_mod.Mutation;
 const backend = @import("ref_backend.zig");
 const layout = @import("layout.zig");
 const coordination = @import("coordination.zig");
-const intent_name = types.RefName.init(layout.transaction_ref) catch unreachable;
 
 // Wire fields stay hexadecimal strings; live publication uses validated values.
 const Change = struct { name: []const u8, old: ?[]const u8, new: ?[]const u8 };
@@ -30,6 +29,7 @@ pub fn transact(mutation: *const Mutation, options: types.PublishOptions) !void 
     defer arena.deinit();
     const scoped = mutation.repo().withAllocator(arena.allocator());
     const git = &scoped;
+    const intent_name = try types.RefName.init(mutation.intent());
     // Recovery belongs to acquisition, before the workflow observes its state.
     if (try readExpectedRef(git, intent_name) != null) return error.RefTransactionPending;
     try mutation_mod.validatePublication(git, options.updates, options.current_branch);
@@ -60,7 +60,7 @@ pub fn transact(mutation: *const Mutation, options: types.PublishOptions) !void 
         backend.publish(git, "stakrr: cancel transaction", cancel.items) catch {};
         return err;
     };
-    try finish(git, saved, options.updates);
+    try finish(git, intent_name, saved, options.updates);
 }
 
 fn publishUpdates(git: *const Git, options: types.PublishOptions, refused: *bool) !void {
@@ -75,7 +75,8 @@ pub fn recover(mutation: *const Mutation) !bool {
     defer arena.deinit();
     const scoped = mutation.repo().withAllocator(arena.allocator());
     const git = &scoped;
-    const loaded = (try load(git)) orelse return false;
+    const intent_name = try types.RefName.init(mutation.intent());
+    const loaded = (try load(git, intent_name)) orelse return false;
     var remaining: std.ArrayList(RefUpdate) = .empty;
     var moves_branch = false;
     for (loaded.updates) |update| {
@@ -106,7 +107,7 @@ pub fn recover(mutation: *const Mutation) !bool {
     }
     try remaining.append(git.allocator, .{ .verify = .{ .name = intent_name, .expected = loaded.oid } });
     try backend.publish(git, loaded.intent.label, remaining.items);
-    try finish(git, loaded.oid, loaded.updates);
+    try finish(git, intent_name, loaded.oid, loaded.updates);
     return true;
 }
 
@@ -118,13 +119,14 @@ fn recoveryPolicy(git: *const Git, intent: Intent) !types.CurrentBranchPolicy {
 }
 
 /// Read-only callers may observe a completed publication awaiting intent cleanup.
-pub fn requirePublished(original: *const Git) !void {
+/// `name` is a stack's intent ref or the repository-wide one.
+pub fn requirePublished(original: *const Git, name: []const u8) !void {
     var arena = std.heap.ArenaAllocator.init(original.allocator);
     defer arena.deinit();
     var scoped = original.withAllocator(arena.allocator());
     scoped.object_format = try original.objectFormat();
     const git = &scoped;
-    const loaded = (try load(git)) orelse return;
+    const loaded = (try load(git, try types.RefName.init(name))) orelse return;
     for (loaded.updates) |update| {
         if (!types.equalOids(try readExpectedRef(git, update.name()), update.newOid()))
             return error.RefTransactionPending;
@@ -132,7 +134,7 @@ pub fn requirePublished(original: *const Git) !void {
 }
 
 /// Returned names and metadata belong to the caller's command arena.
-fn load(git: *const Git) !?Loaded {
+fn load(git: *const Git, intent_name: types.RefName) !?Loaded {
     const saved = (try readExpectedRef(git, intent_name)) orelse return null;
     const path = try std.fmt.allocPrint(git.allocator, "{s}:transaction.json", .{saved.hex()});
     const raw = git.outputRaw(&.{ "cat-file", "blob", path }) catch |err| switch (err) {
@@ -196,11 +198,17 @@ fn validateNames(git: *const Git, updates: []const RefUpdate) !void {
     for (updates) |update| {
         const name = update.name().bytes;
         _ = try types.RefName.init(name);
-        if (std.mem.eql(u8, name, layout.transaction_ref) or
-            std.mem.startsWith(u8, name, layout.transaction_ref ++ "/") or
-            (try names.getOrPut(git.allocator, name)).found_existing)
+        if (reservedIntent(name) or (try names.getOrPut(git.allocator, name)).found_existing)
             return error.InvalidRefName;
     }
+}
+
+/// Intent refs belong to the journal itself; no transaction may write them.
+fn reservedIntent(name: []const u8) bool {
+    return std.mem.eql(u8, name, layout.transaction_ref) or
+        std.mem.startsWith(u8, name, layout.transaction_ref ++ "/") or
+        std.mem.startsWith(u8, name, layout.transactions_prefix) or
+        std.mem.eql(u8, name, layout.transactions_prefix[0 .. layout.transactions_prefix.len - 1]);
 }
 
 fn expected(git: *const Git, changes: []const RefUpdate, comptime side: enum { old, new }) !std.ArrayList(RefUpdate) {
@@ -212,7 +220,7 @@ fn expected(git: *const Git, changes: []const RefUpdate, comptime side: enum { o
     return updates;
 }
 
-fn finish(git: *const Git, saved: Oid, changes: []const RefUpdate) !void {
+fn finish(git: *const Git, intent_name: types.RefName, saved: Oid, changes: []const RefUpdate) !void {
     var updates = try expected(git, changes, .new);
     try updates.append(git.allocator, .{ .delete = .{ .name = intent_name, .old = saved } });
     try backend.publish(git, "stakrr: finish transaction", updates.items);

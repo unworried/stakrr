@@ -5,6 +5,7 @@ const stakrr = @import("stakrr");
 const stack = stakrr.stack;
 const layout = stakrr.layout;
 const Repo = @import("repo.zig").Repo;
+const stack_refs = @import("stack_refs.zig");
 
 /// main ← models ← api (deletes `obsolete`) ← one rolling commit on work
 pub fn setup(repo: *const Repo) !void {
@@ -64,7 +65,7 @@ pub fn valid(repo: *const Repo) !void {
 }
 
 pub fn noSession(repo: *const Repo) !void {
-    try repo.expectNoRef(layout.session_ref);
+    try repo.expectNoRef(stack_refs.session);
 }
 
 pub fn expectRecoverable(repo: *const Repo, oid: []const u8) !void {
@@ -97,7 +98,7 @@ pub fn validConflict(repo: *const Repo) !void {
     defer snapshot.deinit();
     try testing.expectEqual(@as(usize, 3), snapshot.layers.len);
     for (snapshot.layers, [_][]const u8{ "models", "api", "conflict" }) |layer, name| {
-        const ref_name = try std.fmt.allocPrint(testing.allocator, layout.layer_prefix ++ "{s}", .{name});
+        const ref_name = try std.fmt.allocPrint(testing.allocator, stack_refs.layer_prefix ++ "{s}", .{name});
         defer testing.allocator.free(ref_name);
         try testing.expectEqualStrings(ref_name, layer.ref_name);
         try testing.expect(!layer.stale());
@@ -114,11 +115,13 @@ pub fn workspace(repo: *const Repo) !Repo {
     return view;
 }
 pub fn boundary(repo: *const Repo, name: []const u8) ![]u8 {
-    const loaded = try stakrr.state_store.load(&repo.git);
+    var refs = try layout.StackRefs.init(testing.allocator, stack_refs.name);
+    defer refs.deinit(testing.allocator);
+    const loaded = try stakrr.state_store.load(&repo.git, &refs);
     defer testing.allocator.free(loaded.oid);
     var state = loaded.state;
     defer state.deinit();
-    for (state.value.layers) |*layer| if (std.mem.eql(u8, name, layout.layerName(layer.branch.name.bytes).?)) return layer.recorded_boundary_oid.dupeHex(testing.allocator);
+    for (state.value.layers) |*layer| if (std.mem.eql(u8, name, state.value.layerName(layer.branch.name.bytes).?)) return layer.recorded_boundary_oid.dupeHex(testing.allocator);
     return error.TestMissingLayer;
 }
 pub fn expectBoundary(repo: *const Repo, name: []const u8, expected: []const u8) !void {

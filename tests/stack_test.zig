@@ -7,6 +7,7 @@ const stack = @import("stakrr").stack;
 const support = @import("support/repo.zig");
 const Repo = support.Repo;
 const Snapshot = @import("support/snapshot.zig").Snapshot;
+const stack_refs = @import("support/stack_refs.zig");
 
 fn addMerge(repo: *const Repo) !void {
     try repo.exec(&.{ "switch", "-q", "-c", "side", "main" });
@@ -27,7 +28,7 @@ fn addMerge(repo: *const Repo) !void {
 }
 
 fn expectNoState(repo: *const Repo) !void {
-    try repo.expectNoRef(layout.state_ref);
+    try repo.expectNoRef(stack_refs.manifest);
 }
 
 test "inspect: rejects missing manifest" {
@@ -100,7 +101,7 @@ test "initStack refuses a base name rejected by config without changing reposito
             try testing.expectError(error.InvalidRefName, stack.initStack(&repo.git, name));
             try before.expectUnchanged(&repo);
             try expectNoState(&repo);
-            try repo.expectNoRef(layout.transaction_ref);
+            try repo.expectNoRef(stack_refs.transaction);
             try repo.expectFile("user-file", "unstaged\n");
         }
     }
@@ -266,7 +267,7 @@ test "inspect rejects a deleted layer (tip mismatch)" {
     );
 }
 
-test "inspect rejects a foreign stakrr branch outside the rolling history" {
+test "inspect ignores a branch under the layer prefix that the manifest does not list" {
     var repo = try Repo.init();
     defer repo.deinit();
 
@@ -279,10 +280,15 @@ test "inspect rejects a foreign stakrr branch outside the rolling history" {
     try repo.exec(&.{ "branch", "stakrr/foreign", side });
     try repo.exec(&.{ "switch", "-q", "work" });
 
-    try testing.expectError(
-        error.InvalidStack,
-        stack.inspect(&repo.git),
-    );
+    var snapshot = try stack.inspect(&repo.git);
+    defer snapshot.deinit();
+    try testing.expectEqual(@as(usize, 0), snapshot.layers.len);
+    // the prefix is not reserved, so cutting the same name is refused instead
+    const b = try repo.commit("B");
+    defer testing.allocator.free(b);
+    try testing.expectError(error.BranchExists, stack.cut(&repo.git, "foreign", null));
+    try testing.expectError(error.BranchExists, stack.cut(&repo.git, "foreign/child", null));
+    try repo.expectRef("refs/heads/stakrr/foreign", side);
 }
 
 test "inspect rejects work rebased past the anchor" {

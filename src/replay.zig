@@ -3,7 +3,6 @@ const std = @import("std");
 const Git = @import("git.zig").Git;
 const model = @import("stack_state.zig");
 const store = @import("state_store.zig");
-const layout = @import("layout.zig");
 pub const Plan = struct {
     /// Layer boundaries followed by the work tip, in declared order.
     boundaries: []const []const u8,
@@ -35,7 +34,8 @@ pub fn plan(git: *const Git, state: model.StackState, work: []const u8, active: 
     return result;
 }
 pub const Publication = struct { manifest: []const u8, updates: []const Git.RefUpdate };
-pub fn publication(git: *const Git, state: model.StackState, old_manifest: []const u8, expected: []const []const u8, rewritten: []const []const u8) !Publication {
+/// `manifest_ref` is the stack's manifest ref, compared and swapped from `old_manifest`.
+pub fn publication(git: *const Git, manifest_ref: []const u8, state: model.StackState, old_manifest: []const u8, expected: []const []const u8, rewritten: []const []const u8) !Publication {
     if (expected.len != state.layers.len + 1 or rewritten.len != expected.len) return error.InvalidStack;
     const a = git.allocator;
     var next = state;
@@ -59,7 +59,7 @@ pub fn publication(git: *const Git, state: model.StackState, old_manifest: []con
         const name = if (i < layers.len) layers[i].branch.name.bytes else state.work_branch.name.bytes;
         update.* = if (eql(from, to)) try git.verifyRef(name, from) else try git.updateRef(name, from, to);
     }
-    updates[expected.len] = try git.updateRef(layout.state_ref, old_manifest, oid);
+    updates[expected.len] = try git.updateRef(manifest_ref, old_manifest, oid);
     return .{ .manifest = oid, .updates = updates };
 }
 fn eql(a: []const u8, b: []const u8) bool {

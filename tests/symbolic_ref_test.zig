@@ -10,6 +10,7 @@ const publication_ref = "refs/stakrr/publication-test";
 const Repo = @import("support/repo.zig").Repo;
 const cli = @import("support/cli.zig");
 const fixture = @import("support/edit_fixture.zig");
+const stack_refs = @import("support/stack_refs.zig");
 
 const victim = "refs/heads/victim";
 const formats = [_][]const u8{ "sha1", "sha256" };
@@ -262,7 +263,7 @@ fn resetRefCase(format: []const u8, name: []const u8, delete_layers: bool, dangl
     try before.expectUnchanged(&repo);
     try expectSymbolic(&repo, name);
     if (dangling) try expectAbsent(&repo, victim) else try expectDirect(&repo, victim, old);
-    try expectAbsent(&repo, layout.transaction_ref);
+    try expectAbsent(&repo, stack_refs.transaction);
     try testing.expectError(error.SymbolicRef, result);
 }
 
@@ -271,7 +272,7 @@ test "reset refuses symbolic layer branches including dangling refs and kept lay
 }
 
 test "reset refuses a symbolic tip including a dangling ref" {
-    try resetRef(layout.state_ref);
+    try resetRef(stack_refs.manifest);
 }
 
 test "init refuses a symbolic work branch without adopting its target" {
@@ -290,18 +291,17 @@ test "init refuses a symbolic work branch without adopting its target" {
     }
 }
 
-test "reset refuses an orphan dangling symbolic layer without a record" {
+test "reset leaves an unlisted dangling symbolic branch under the layer prefix alone" {
     for (formats) |format| {
         var repo = try Repo.initOptions(.{ .object_format = format });
         defer repo.deinit();
         try setup(&repo);
         try alias(&repo, "refs/heads/stakrr/orphan/nested", null);
-        var before = try Snapshot.capture(&repo);
-        defer before.deinit();
-        try testing.expectError(error.SymbolicRef, reset(&repo, true));
-        try before.expectUnchanged(&repo);
+        // Membership comes from the manifest, so the alias is not a layer.
+        try reset(&repo, true);
         try expectSymbolic(&repo, "refs/heads/stakrr/orphan/nested");
         try expectAbsent(&repo, victim);
+        try expectAbsent(&repo, subject);
     }
 }
 
@@ -333,7 +333,7 @@ test "reftable prefix discovery refuses safely while explicit ref transactions r
         return error.GitFailed;
     }
     try repo.exec(&.{ "symbolic-ref", "refs/heads/stakrr/orphan", "refs/heads/missing" });
-    try testing.expectError(error.UnsupportedRefStorage, repo.git.listDirectRefs(layout.layer_prefix));
+    try testing.expectError(error.UnsupportedRefStorage, repo.git.listDirectRefs(stack_refs.layer_prefix));
     var mutation = try @import("stakrr").mutation.begin(&repo.git, .refs);
     defer mutation.deinit();
     try mutation.publish(.{ .message = "reftable direct publication", .updates = &.{try repo.git.createRef("refs/stakrr/direct", old)} });
@@ -356,7 +356,7 @@ test "direct ref reads and branch commit queries reject direct and dangling symb
 
             try testing.expectError(error.SymbolicRef, repo.git.readDirectRef(try stakrr.git.RefName.init(subject)));
             try testing.expectError(error.SymbolicRef, repo.git.branchCommit(try stakrr.git.BranchRef.init(subject)));
-            try testing.expectError(error.SymbolicRef, repo.git.listDirectRefs(layout.layer_prefix));
+            try testing.expectError(error.SymbolicRef, repo.git.listDirectRefs(stack_refs.layer_prefix));
             try testing.expect(std.mem.indexOf(u8, diagnostics.stderr(), subject) != null);
             try testing.expect(std.mem.indexOf(u8, diagnostics.stderr(), victim) != null);
             try before.expectUnchanged(&repo);
@@ -418,13 +418,13 @@ test "linked worktree discovery checks shared loose refs and ignores lock files"
             .sub_path = ".git/refs/heads/stakrr/probe.lock",
             .data = "ref: refs/heads/missing\n",
         });
-        var refs = try git.listDirectRefs(layout.layer_prefix);
+        var refs = try git.listDirectRefs(stack_refs.layer_prefix);
         defer refs.deinit(testing.allocator);
         try testing.expectEqual(@as(usize, 1), refs.refs.len);
         try testing.expectEqualStrings(subject, refs.refs[0].name.bytes);
         try testing.expectEqualStrings(old, refs.refs[0].oid.hex());
         try alias(&repo, "refs/heads/stakrr/nested/orphan", null);
-        try testing.expectError(error.SymbolicRef, git.listDirectRefs(layout.layer_prefix));
+        try testing.expectError(error.SymbolicRef, git.listDirectRefs(stack_refs.layer_prefix));
         try expectSymbolic(&repo, "refs/heads/stakrr/nested/orphan");
     }
 }
@@ -433,7 +433,7 @@ test "CLI reports the symbolic ref and target while preserving user work" {
     var repo = try Repo.init();
     defer repo.deinit();
     try setup(&repo);
-    try alias(&repo, layout.state_ref, null);
+    try alias(&repo, stack_refs.manifest, null);
     try dirty(&repo);
     var before = try Snapshot.capture(&repo);
     defer before.deinit();
@@ -441,9 +441,9 @@ test "CLI reports the symbolic ref and target while preserving user work" {
     defer result.deinit();
     try testing.expectEqual(@as(?u8, 0), result.code);
     try testing.expect(std.mem.indexOf(u8, result.stdout, "symbolic ref; direct ref required") != null);
-    try testing.expect(std.mem.indexOf(u8, result.stdout, layout.state_ref) != null);
+    try testing.expect(std.mem.indexOf(u8, result.stdout, stack_refs.manifest) != null);
     try before.expectUnchanged(&repo);
-    try expectSymbolic(&repo, layout.state_ref);
+    try expectSymbolic(&repo, stack_refs.manifest);
 }
 
 test "reset refuses to delete the checked-out layer through branch aliases" {
@@ -470,7 +470,7 @@ test "reset refuses to delete the checked-out layer through branch aliases" {
 
             try testing.expectError(error.LayerCheckedOut, reset(&repo, true));
             try before.expectUnchanged(&repo);
-            try expectAbsent(&repo, layout.transaction_ref);
+            try expectAbsent(&repo, stack_refs.transaction);
 
             // The aliases themselves must not prevent deletion once the layer
             // is no longer checked out.
@@ -710,7 +710,7 @@ fn fixRefCase(format: []const u8, name: []const u8) !void {
     var repo = try Repo.initOptions(.{ .object_format = format });
     defer repo.deinit();
     try fixture.setup(&repo);
-    if (std.mem.eql(u8, name, layout.oplog_ref)) {
+    if (std.mem.eql(u8, name, stack_refs.oplog)) {
         try dirtyFix(&repo);
         try repo.write("model", "first fix\n");
         try repo.exec(&.{ "add", "model" });
@@ -728,8 +728,8 @@ fn fixRefCase(format: []const u8, name: []const u8) !void {
     try before.expectUnchanged(&repo);
     try expectSymbolic(&repo, name);
     try expectDirect(&repo, victim, old);
-    try expectAbsent(&repo, layout.transaction_ref);
-    try expectAbsent(&repo, layout.session_ref);
+    try expectAbsent(&repo, stack_refs.transaction);
+    try expectAbsent(&repo, stack_refs.session);
     try testing.expectError(error.SymbolicRef, result);
 }
 
@@ -738,7 +738,7 @@ test "fix refuses symbolic layer branches" {
 }
 
 test "fix refuses a symbolic tip" {
-    try fixRef(layout.state_ref);
+    try fixRef(stack_refs.manifest);
 }
 
 test "fix refuses a symbolic rolling branch" {
@@ -750,7 +750,7 @@ test "fix refuses a symbolic base branch" {
 }
 
 test "fix refuses a symbolic operation log" {
-    try fixRef(layout.oplog_ref);
+    try fixRef(stack_refs.oplog);
 }
 
 fn commandRace(is_fix: bool, name: []const u8, label: []const u8) !void {
@@ -777,7 +777,7 @@ fn commandRaceCase(format: []const u8, is_fix: bool, name: []const u8, label: []
     try before.expectUnchanged(&repo);
     try expectSymbolic(&repo, name); // Proves the selected race actually ran.
     try expectDirect(&repo, victim, old);
-    try expectAbsent(&repo, layout.transaction_ref);
+    try expectAbsent(&repo, stack_refs.transaction);
     try expectDriverError(result, error.GitFailed);
 }
 
@@ -798,7 +798,7 @@ test "fix refuses symbolic substitution after intent creation before publication
 }
 
 test "fix refuses a guard becoming symbolic immediately before publication" {
-    try commandRace(true, layout.state_ref, "stakrr: fix");
+    try commandRace(true, stack_refs.manifest, "stakrr: fix");
 }
 
 fn dirtyFix(repo: *const Repo) !void {

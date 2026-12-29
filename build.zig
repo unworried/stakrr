@@ -81,6 +81,8 @@ pub fn build(b: *std.Build) void {
         "tests/fix_test.zig",
         "tests/transaction_test.zig",
         "tests/symbolic_ref_test.zig",
+        "tests/multi_stack_test.zig",
+        "tests/migrate_test.zig",
     };
 
     for (integration_tests) |path| {

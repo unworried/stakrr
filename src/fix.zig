@@ -30,13 +30,16 @@ pub const Options = struct {
 };
 
 pub const Result = struct {
-    /// short name of the fixed layer, owned by the caller's allocator
+    /// cut name of the fixed layer, owned by the caller's allocator
     layer: []const u8,
+    /// the fixed layer's short branch name, owned by the caller's allocator
+    branch: []const u8,
     /// commits above the fixed layer that were rewritten
     replayed: usize,
 
     pub fn deinit(self: *Result, allocator: std.mem.Allocator) void {
         allocator.free(self.layer);
+        allocator.free(self.branch);
         self.* = undefined;
     }
 };
@@ -50,7 +53,7 @@ pub fn fix(original_git: *const Git, options: Options) !Result {
     const git = mutation.repo();
     const allocator = git.allocator;
 
-    var snapshot = try stack.inspect(git);
+    var snapshot = try stack.inspectStack(git, mutation.stackRefs());
     defer snapshot.deinit();
     const layers = snapshot.layers;
 
@@ -61,7 +64,7 @@ pub fn fix(original_git: *const Git, options: Options) !Result {
     if (layers.len == 0) return error.NoLayers;
     // commits made on a layer must be restacked before anything else moves it
     for (layers) |layer| if (layer.stale()) return error.StaleLayers;
-    const index = try findLayer(layers, options.layer);
+    const index = try findLayer(snapshot, options.layer);
 
     if (try git.check(&.{ "diff", "--no-relative", "--cached", "--quiet" }, 1)) return error.NothingStaged;
     const work_old = snapshot.work_oid;
@@ -101,8 +104,11 @@ pub fn fix(original_git: *const Git, options: Options) !Result {
 
     try publish(&mutation, snapshot, moved);
 
+    const layer = try original_git.allocator.dupe(u8, snapshot.state.layerName(layers[index].ref_name).?);
+    errdefer original_git.allocator.free(layer);
     return .{
-        .layer = try original_git.allocator.dupe(u8, layout.layerName(layers[index].ref_name).?),
+        .layer = layer,
+        .branch = try original_git.allocator.dupe(u8, layout.shortBranch(layers[index].ref_name)),
         .replayed = plan.commits.len,
     };
 }
@@ -114,8 +120,9 @@ fn publish(mutation: *const Mutation, snapshot: stack.Snapshot, moved: []const [
     const expected = try a.alloc([]const u8, snapshot.layers.len + 1);
     for (snapshot.layers, expected[0..snapshot.layers.len]) |layer, *oid| oid.* = layer.branch_oid;
     expected[expected.len - 1] = snapshot.work_oid;
-    const publication = try replay.publication(git, snapshot.state, snapshot.manifest_oid, expected, moved);
-    const old = try git.readDirectRefAlloc(try RefName.init(layout.oplog_ref));
+    const refs = mutation.stackRefs();
+    const publication = try replay.publication(git, refs.manifest, snapshot.state, snapshot.manifest_oid, expected, moved);
+    const old = try git.readDirectRefAlloc(try RefName.init(refs.oplog));
     var moves: std.ArrayList(operations.Move) = .empty;
     for (expected, moved, 0..) |from, to, i| {
         if (eql(from, to)) continue;
@@ -125,17 +132,13 @@ fn publish(mutation: *const Mutation, snapshot: stack.Snapshot, moved: []const [
     const record = try operations.create(git, .{ .kind = .fix, .before_manifest = snapshot.manifest_oid, .after_manifest = publication.manifest, .moves = moves.items, .rescue = &.{snapshot.work_oid}, .previous = old }, null);
     var updates: std.ArrayList(Git.RefUpdate) = .empty;
     try updates.appendSlice(a, publication.updates);
-    try updates.append(a, try operations.update(git, old, record));
+    try updates.append(a, try operations.update(git, refs.oplog, old, record));
     try mutation.publish(.{ .message = "stakrr: fix", .updates = updates.items, .current_branch = .{ .allow = snapshot.config.work_ref } });
 }
 
-fn findLayer(layers: []const stack.Layer, name: ?[]const u8) !usize {
-    const wanted = name orelse return layers.len - 1;
-    for (layers, 0..) |layer, i| {
-        const short = layout.layerName(layer.ref_name) orelse continue;
-        if (eql(short, wanted)) return i;
-    }
-    return error.UnknownCut;
+fn findLayer(snapshot: stack.Snapshot, name: ?[]const u8) !usize {
+    const wanted = name orelse return snapshot.layers.len - 1;
+    return stack.findLayer(snapshot.state, snapshot.layers, wanted) orelse error.UnknownCut;
 }
 
 fn eql(a: []const u8, b: []const u8) bool {
