@@ -4,28 +4,37 @@ notable changes to stakrr, generated from conventional commits by
 [git-cliff](https://git-cliff.org).
 
 
-## v0.2.0
+## v0.3.0
 
-<sub>2026-10-29 · [diff](https://github.com/unworried/stakrr/compare/v0.1.1...v0.2.0)</sub>
+<sub>2026-12-29 · [diff](https://github.com/unworried/stakrr/compare/v0.1.1...v0.3.0)</sub>
 
 ### ⚠ breaking
 
-- **stack** unify state and isolate replay execution [`c873817`](https://github.com/unworried/stakrr/commit/c873817e040656c2f660052f0c4f726c68309bc4)
+If you used v0.2 from source, upgrade every Stakrr binary that accesses
+the repository, then run `stakrr migrate` once. This command does not
+convert v0.1 stacks.
+
+- **stack** unify state and isolate replay execution ([#36](https://github.com/unworried/stakrr/pull/36)) [`1c22249`](https://github.com/unworried/stakrr/commit/1c222494d1ac9761be9804a20f6b11995b805bec)
+- **stack** support multiple independent stacks per repository ([#45](https://github.com/unworried/stakrr/pull/45)) [`493de59`](https://github.com/unworried/stakrr/commit/493de5907ca59c3bb8d798ae1c70a744ee37b45e)
 
 ### ▸ features
 
-- **stack** add a validated manifest model and codec [`72aa95e`](https://github.com/unworried/stakrr/commit/72aa95e1088e6683e36a41681edf2c886dca2d60)
-- **cli** add bash tab completion [`80438f8`](https://github.com/unworried/stakrr/commit/80438f83b868ad5dd3b42737f5f3cd911347a1f0)
+- **stack** add a validated manifest model and codec ([#35](https://github.com/unworried/stakrr/pull/35)) [`251a106`](https://github.com/unworried/stakrr/commit/251a10606bfba018c510c14bbd3353fdcf5df43f)
+- **cli** add bash tab completion ([#40](https://github.com/unworried/stakrr/pull/40)) [`9ec5315`](https://github.com/unworried/stakrr/commit/9ec5315e1e548e6b43093d2b2aa61c441eaba824)
+- **cli** list stacks and expose status as JSON ([#46](https://github.com/unworried/stakrr/pull/46)) [`224d908`](https://github.com/unworried/stakrr/commit/224d908ffee0f771e93531de792cca7717bb67c9)
+
+### ▸ perf
+
+- **stack** batch repository reads and stack discovery ([#47](https://github.com/unworried/stakrr/pull/47)) [`2d52b10`](https://github.com/unworried/stakrr/commit/2d52b10783775d48d8bf9960f8cc7b367b9484d7)
 
 ### ▸ internals
 
-- **architecture** define stack state and replay ownership [`acd1eff`](https://github.com/unworried/stakrr/commit/acd1effd43965f379cc5c0e35b8ebdf739b71884)
-- **stack** verify manifest and workspace recovery invariants [`420fc7c`](https://github.com/unworried/stakrr/commit/420fc7c6248867784789be6ec31ead37067239b6)
-- **cli** document manifest state and replay workspaces [`67ed4cf`](https://github.com/unworried/stakrr/commit/67ed4cff1dea8ad9e57d14f056f3bb93c47af172)
-
-### ▸ other
-
-- wip [`ee99a9e`](https://github.com/unworried/stakrr/commit/ee99a9ee1fdfa1e0a6531705b47cc624fcce8499)
+- **stack** verify manifest and workspace recovery invariants ([#38](https://github.com/unworried/stakrr/pull/38)) [`6f27fe2`](https://github.com/unworried/stakrr/commit/6f27fe2164561f46ac664891086cab4b0c118c56)
+- **cli** document manifest state and replay workspaces ([#39](https://github.com/unworried/stakrr/pull/39)) [`3b9c093`](https://github.com/unworried/stakrr/commit/3b9c0938693296334684e5beec914f8c774b7ee4)
+- **release** prepare v0.2.0 ([#41](https://github.com/unworried/stakrr/pull/41)) [`9e47a9e`](https://github.com/unworried/stakrr/commit/9e47a9e2fb66fd550dd5ac818980ff1b9c2fc025)
+- **deps** bump actions/download-artifact from 7 to 8 ([#42](https://github.com/unworried/stakrr/pull/42)) [`9a3b0d3`](https://github.com/unworried/stakrr/commit/9a3b0d3c5b27cbf5cd5aa2294397af268ff2c67b)
+- **git** batch object reads and resolve effective configuration ([#44](https://github.com/unworried/stakrr/pull/44)) [`c76fdf1`](https://github.com/unworried/stakrr/commit/c76fdf165e20b10e704cf4469ebd717cd4ff02d6)
+- guard release tagging and smoke-test native archives ([#48](https://github.com/unworried/stakrr/pull/48)) [`12974ed`](https://github.com/unworried/stakrr/commit/12974edce0985a191b121d720ff66670baf40b16)
 
 ## v0.1.1 ── stateless to statey
 
