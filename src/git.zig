@@ -40,7 +40,7 @@ pub const Diagnostics = struct {
         return self.buf[0..self.len];
     }
 
-    fn record(self: *Diagnostics, text: []const u8) void {
+    pub fn record(self: *Diagnostics, text: []const u8) void {
         const trimmed = std.mem.trim(u8, text, " \t\r\n");
         self.len = @min(trimmed.len, self.buf.len);
         @memcpy(self.buf[0..self.len], trimmed[0..self.len]);
@@ -386,17 +386,32 @@ pub const Git = struct {
         return self.check(&.{ "merge-base", "--is-ancestor", "--end-of-options", a, b }, 1);
     }
 
+    /// A repository-local value only.
     pub fn configGet(
         self: *const Git,
         key: []const u8,
     ) !?[]u8 {
-        const value = (try self.query(&.{ "config", "--null", "--local", "--get-all", key }, 1)) orelse
+        return self.configValue(&.{ "config", "--null", "--local", "--get-all", key }, false);
+    }
+
+    /// The value Git itself would use: the last one set across worktree,
+    /// local, global and system config, so a value may be overridden per
+    /// level. An explicitly empty value is returned as such.
+    pub fn configGetEffective(
+        self: *const Git,
+        key: []const u8,
+    ) !?[]u8 {
+        return self.configValue(&.{ "config", "--null", "--get", key }, true);
+    }
+
+    fn configValue(self: *const Git, args: []const []const u8, allow_empty: bool) !?[]u8 {
+        const value = (try self.query(args, 1)) orelse
             return null;
         errdefer self.allocator.free(value);
 
         // Preserve value boundaries: trimming newlines could hide a trailing
         // empty value or a newline embedded in a config value.
-        if (value.len <= 1 or value[value.len - 1] != 0 or
+        if (value.len < @as(usize, if (allow_empty) 1 else 2) or value[value.len - 1] != 0 or
             std.mem.indexOfAny(u8, value[0 .. value.len - 1], "\x00\r\n") != null)
             return error.InvalidGitConfig;
 
@@ -528,6 +543,66 @@ pub const Git = struct {
         errdefer self.allocator.free(result.stdout);
         if ((try exitCode(result)) != 0) return self.recordFailure(result.stderr);
         return self.allocator.realloc(result.stdout, std.mem.trimEnd(u8, result.stdout, "\r\n").len);
+    }
+
+    /// Successful stdout for `data` on stdin, unchanged (binary-safe).
+    pub fn inputOutputRaw(self: *const Git, args: []const []const u8, data: []const u8) ![]u8 {
+        const result = try self.inputResult(args, data);
+        defer self.allocator.free(result.stderr);
+        errdefer self.allocator.free(result.stdout);
+        if ((try exitCode(result)) != 0) return self.recordFailure(result.stderr);
+        return result.stdout;
+    }
+
+    /// Objects read by one `cat-file --batch`. Contents borrow `raw`.
+    pub const Blobs = struct {
+        raw: []u8,
+        objects: []?Object,
+
+        pub const Object = struct { kind: []const u8, data: []const u8 };
+
+        pub fn deinit(self: *Blobs, allocator: Allocator) void {
+            allocator.free(self.objects);
+            allocator.free(self.raw);
+            self.* = undefined;
+        }
+    };
+
+    /// Read several objects in one process; a missing object is null.
+    /// Specs are object names such as `<oid>` or `<oid>:<path>`.
+    pub fn readObjects(self: *const Git, specs: []const []const u8) !Blobs {
+        var request: std.ArrayList(u8) = .empty;
+        defer request.deinit(self.allocator);
+        for (specs) |spec| {
+            if (std.mem.indexOfAny(u8, spec, "\r\n") != null) return error.InvalidGitOutput;
+            try request.appendSlice(self.allocator, spec);
+            try request.append(self.allocator, '\n');
+        }
+        const raw = try self.inputOutputRaw(&.{ "cat-file", "--batch" }, request.items);
+        errdefer self.allocator.free(raw);
+        const objects = try self.allocator.alloc(?Blobs.Object, specs.len);
+        errdefer self.allocator.free(objects);
+        var at: usize = 0;
+        for (objects) |*object| {
+            const end = std.mem.indexOfScalarPos(u8, raw, at, '\n') orelse return error.InvalidGitOutput;
+            const header = raw[at..end];
+            at = end + 1;
+            if (std.mem.endsWith(u8, header, " missing") or std.mem.endsWith(u8, header, " ambiguous")) {
+                object.* = null;
+                continue;
+            }
+            var fields = std.mem.splitScalar(u8, header, ' ');
+            _ = fields.next() orelse return error.InvalidGitOutput;
+            const kind = fields.next() orelse return error.InvalidGitOutput;
+            const size = std.fmt.parseInt(usize, fields.next() orelse return error.InvalidGitOutput, 10) catch
+                return error.InvalidGitOutput;
+            if (fields.next() != null or raw.len < at + size + 1 or raw[at + size] != '\n')
+                return error.InvalidGitOutput;
+            object.* = .{ .kind = kind, .data = raw[at .. at + size] };
+            at += size + 1;
+        }
+        if (at != raw.len) return error.InvalidGitOutput;
+        return .{ .raw = raw, .objects = objects };
     }
 
     fn inputResult(self: *const Git, args: []const []const u8, data: []const u8) !std.process.RunResult {
