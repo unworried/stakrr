@@ -9,8 +9,10 @@ pub const Command = union(enum) {
     help,
     version,
     init: struct { base: []const u8, prefix: ?[]const u8 = null },
-    status,
+    status: Output,
+    stacks: Output,
     migrate,
+    complete: Completion,
     log,
     undo,
     cut: struct { name: []const u8, at: ?[]const u8 = null },
@@ -20,6 +22,11 @@ pub const Command = union(enum) {
     edit: edit.Request,
     fix: fix.Options,
 };
+
+pub const Output = struct { json: bool = false };
+
+/// Hidden `__complete` targets for shell completion scripts.
+pub const Completion = enum { cuts, stacks };
 
 pub const ParseError = error{ InvalidArguments, UnknownCommand };
 
@@ -93,9 +100,16 @@ pub fn parseArgs(args: []const []const u8) ParseError!Command {
         return .{ .init = .{ .base = base orelse return error.InvalidArguments, .prefix = prefix } };
     }
 
+    if (eql(command, "stacks")) return .{ .stacks = try output(rest) };
+
     if (eql(command, "migrate")) {
         if (rest.len != 0) return error.InvalidArguments;
         return .migrate;
+    }
+
+    if (eql(command, "__complete")) {
+        if (rest.len != 1) return error.InvalidArguments;
+        return .{ .complete = std.meta.stringToEnum(Completion, rest[0]) orelse return error.InvalidArguments };
     }
 
     if (eql(command, "undo")) {
@@ -108,10 +122,7 @@ pub fn parseArgs(args: []const []const u8) ParseError!Command {
         return .log;
     }
 
-    if (eql(command, "status")) {
-        if (rest.len != 0) return error.InvalidArguments;
-        return .status;
-    }
+    if (eql(command, "status")) return .{ .status = try output(rest) };
 
     if (eql(command, "cut")) {
         var name: ?[]const u8 = null;
@@ -198,6 +209,13 @@ pub fn parseArgs(args: []const []const u8) ParseError!Command {
     return error.UnknownCommand;
 }
 
+/// `[--json]`
+fn output(rest: []const []const u8) ParseError!Output {
+    if (rest.len == 0) return .{};
+    if (rest.len == 1 and eql(rest[0], "--json")) return .{ .json = true };
+    return error.InvalidArguments;
+}
+
 /// option values and positionals must be non-empty and not look like flags
 fn value(arg: []const u8) ParseError![]const u8 {
     if (arg.len == 0 or arg[0] == '-') return error.InvalidArguments;
@@ -245,7 +263,7 @@ test "parseArgs: init" {
 test "parse: --stack is global and keeps -m messages verbatim" {
     const a = try parse(testing.allocator, &.{ "stakrr", "--stack", "jack/feature", "status" });
     try testing.expectEqualStrings("jack/feature", a.stack.?);
-    try testing.expectEqual(Command.status, a.command);
+    try testing.expect(!a.command.status.json);
 
     const b = try parse(testing.allocator, &.{ "stakrr", "cut", "api", "--stack=work", "--at", "HEAD~1" });
     try testing.expectEqualStrings("work", b.stack.?);
@@ -268,10 +286,18 @@ test "parse: --stack is global and keeps -m messages verbatim" {
     }) |args| try testing.expectError(error.InvalidArguments, parse(testing.allocator, args));
 }
 
-test "parseArgs: migrate" {
+test "parseArgs: stacks, json output, migrate and completion" {
+    try testing.expect((try parseArgs(&.{ "stakrr", "status", "--json" })).status.json);
+    try testing.expect(!(try parseArgs(&.{ "stakrr", "stacks" })).stacks.json);
+    try testing.expect((try parseArgs(&.{ "stakrr", "stacks", "--json" })).stacks.json);
     try testing.expectEqual(Command.migrate, try parseArgs(&.{ "stakrr", "migrate" }));
+    try testing.expectEqual(Completion.cuts, (try parseArgs(&.{ "stakrr", "__complete", "cuts" })).complete);
+    try testing.expectEqual(Completion.stacks, (try parseArgs(&.{ "stakrr", "__complete", "stacks" })).complete);
     for ([_][]const []const u8{
+        &.{ "stakrr", "stacks", "--json", "x" },
         &.{ "stakrr", "migrate", "x" },
+        &.{ "stakrr", "__complete" },
+        &.{ "stakrr", "__complete", "files" },
     }) |args| try testing.expectError(error.InvalidArguments, parseArgs(args));
 }
 
@@ -294,7 +320,7 @@ test "parseArgs: cut accepts --at in any position" {
 }
 
 test "parseArgs: status and reset" {
-    try testing.expectEqual(Command.status, try parseArgs(&.{ "stakrr", "status" }));
+    try testing.expect(!(try parseArgs(&.{ "stakrr", "status" })).status.json);
     try testing.expectError(error.InvalidArguments, parseArgs(&.{ "stakrr", "status", "x" }));
 
     try testing.expect(!(try parseArgs(&.{ "stakrr", "reset" })).reset.delete_layers);

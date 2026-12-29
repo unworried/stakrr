@@ -386,6 +386,72 @@ test "a stack lock released within stakrr.lockTimeout lets the command wait and 
     try release.await(testing.io);
 }
 
+test "cli: stacks and status print parseable json and --stack selects a stack" {
+    var repo = try Repo.init();
+    defer repo.deinit();
+    try fixture.setup(&repo);
+    const other = try secondStack(&repo, "jack/");
+    defer other.cwd.?.close(testing.io);
+
+    const listed = try cli.run(&repo, &.{ "stacks", "--json" });
+    defer listed.deinit();
+    try testing.expectEqual(@as(?u8, 0), listed.code);
+    var stacks = try std.json.parseFromSlice(std.json.Value, testing.allocator, listed.stdout, .{});
+    defer stacks.deinit();
+    try testing.expectEqual(@as(i64, 1), stacks.value.object.get("version").?.integer);
+    try testing.expectEqual(@as(usize, 2), stacks.value.object.get("stacks").?.array.items.len);
+
+    const text = try cli.run(&repo, &.{"stacks"});
+    defer text.deinit();
+    try testing.expectEqual(@as(?u8, 0), text.code);
+    try testing.expect(std.mem.indexOf(u8, text.stdout, "▸ work") != null);
+
+    const status = try cli.run(&repo, &.{ "--stack", "other", "status", "--json" });
+    defer status.deinit();
+    try testing.expectEqual(@as(?u8, 0), status.code);
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, status.stdout, .{});
+    defer parsed.deinit();
+    const object = parsed.value.object;
+    try testing.expectEqualStrings("other", object.get("stack").?.string);
+    try testing.expectEqualStrings("jack/", object.get("layer_prefix").?.string);
+    const layers = object.get("layers").?.array.items;
+    try testing.expectEqual(@as(usize, 1), layers.len);
+    try testing.expectEqualStrings("models", layers[0].object.get("name").?.string);
+    try testing.expectEqual(@as(i64, 1), layers[0].object.get("commits").?.integer);
+    try testing.expect(object.get("session").? == .null);
+
+    const cut = try cli.run(&repo, &.{ "cut", "--stack=other", "late" });
+    defer cut.deinit();
+    try testing.expectEqual(@as(?u8, 1), cut.code);
+    try testing.expect(std.mem.indexOf(u8, cut.stderr, "rolling work branch") != null);
+
+    const cuts = try cli.run(&repo, &.{ "__complete", "cuts" });
+    defer cuts.deinit();
+    try testing.expectEqualStrings("models\napi\n", cuts.stdout);
+    const names = try cli.run(&repo, &.{ "__complete", "stacks" });
+    defer names.deinit();
+    try testing.expectEqualStrings("other\nwork\n", names.stdout);
+}
+
+test "cli: an ambiguous base lists the stacks to choose from" {
+    var repo = try Repo.init();
+    defer repo.deinit();
+    try fixture.setup(&repo);
+    const other = try secondStack(&repo, "jack/");
+    defer other.cwd.?.close(testing.io);
+    try repo.exec(&.{ "switch", "-q", "main" });
+    const result = try cli.run(&repo, &.{"status"});
+    defer result.deinit();
+    try testing.expectEqual(@as(?u8, 1), result.code);
+    try testing.expect(std.mem.indexOf(u8, result.stderr, "pass --stack <name>") != null);
+    try testing.expect(std.mem.indexOf(u8, result.stderr, "stakrr --stack other") != null);
+    try testing.expect(std.mem.indexOf(u8, result.stderr, "stakrr --stack work") != null);
+    const outside = try cli.run(&repo, &.{ "__complete", "cuts" });
+    defer outside.deinit();
+    try testing.expectEqual(@as(?u8, 0), outside.code);
+    try testing.expectEqualStrings("", outside.stdout);
+}
+
 test "a detached HEAD in a repository without stacks resolves to no stack" {
     var repo = try Repo.init();
     defer repo.deinit();

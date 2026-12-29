@@ -69,8 +69,9 @@ For Bash (3.2+), source the completion file in `~/.bashrc`:
 source /absolute/path/to/stakrr/completions/stakrr.bash
 ```
 
-Completion covers commands, flags, cut names for `go` and `fix`, local branches
-for `init --base`, and refs for `cut --at`.
+Completion covers commands, flags, the current stack's cut names for `go` and
+`fix`, stack names for `--stack`, local branches for `init --base`, and refs for
+`cut --at`.
 
 ## // compatibility and limits
 
@@ -82,6 +83,8 @@ for `init --base`, and refs for `cut --at`.
 - `restack` requires a clean index and working tree, including untracked files.
   Replay uses a dedicated workspace; unrelated ignored build output may remain.
 - Remote publication and restacking onto a moved base remain planned.
+- Upgrading from v0.2: upgrade every stakrr binary that touches the repository,
+  then run `stakrr migrate` once. An older binary can recreate the v0.2 refs.
 
 ## // usage
 
@@ -95,6 +98,35 @@ stakrr cut models --at HEAD~3    # oldest work becomes stakrr/models
 stakrr cut api                   # everything since, up to the tip, becomes stakrr/api
 stakrr status
 ```
+
+## // several stacks
+
+A repository can hold any number of stacks, typically one per linked worktree.
+Each stack is named by its rolling (work) branch, and every branch belongs to at
+most one stack; stacks may share a base.
+
+```sh
+git config stakrr.prefix jack/   # layer prefix for new stacks (default stakrr/)
+cd ../wt-search && stakrr init --base main          # stack "search"
+stakrr cut models                                   # creates jack/models
+cd ../wt-billing && stakrr init --base main --prefix jack/billing-
+stakrr stacks                     # every stack, its base, layers and worktrees
+stakrr --stack search status      # act on a stack from anywhere
+```
+
+The prefix is recorded when a stack is created, so changing `stakrr.prefix`
+later never renames existing layers. An empty prefix (`--prefix=`) cuts bare
+branch names. A command picks its stack from `--stack`, then the current branch
+(the work branch, a layer, or the base of exactly one stack), then the replay
+workspace of a pending restack, then `STAKRR_STACK`. From a base shared by
+several stacks it stops with the candidates listed.
+
+Stacks are independent: a pending restack or interrupted publication in one
+blocks only that stack. Concurrent commands on the same stack wait for its lock
+for up to `stakrr.lockTimeout` milliseconds (default 10000; 0 fails at once) and
+name the holder on timeout. `status --json` and `stacks --json` print versioned,
+machine-readable output; it contains local paths and branch names and is never
+sent anywhere.
 
 ## // fixing earlier cuts
 
@@ -143,8 +175,8 @@ branches inside an edit is unsupported.
 implicit commits or stashes are made. Replay runs in a dedicated locked worktree;
 unrelated ignored files may remain in your checkout. `go`, `up` and `down` use
 normal Git navigation and refuse to overwrite ignored files. While a restack is
-pending, `init`, `cut`, `fix`, `reset`, `go`, `up` and `down` are blocked in every
-worktree.
+pending, `init`, `cut`, `fix`, `reset`, `go`, `up` and `down` are blocked for that
+stack in every worktree; other stacks are unaffected.
 
 On a conflict, the restack stays pending and its state is saved:
 
@@ -180,7 +212,7 @@ stakrr log
 git branch rescue <commit-from-the-rescue-column>
 ```
 
-Completed operation records remain reachable from `refs/stakrr/oplog`. Checkpoints keep
+Completed operation records remain reachable from `refs/stakrr/oplogs/<work>`. Checkpoints keep
 original boundaries and observed edit/replay commits reachable even after
 `git gc --prune=now`. Retention is intentional and has no automatic expiry. Direct Git
 commands in other processes do not take stakrr's lock; avoid concurrent manual
@@ -197,7 +229,7 @@ hint: restore it: git update-ref refs/heads/stakrr/api 1a2b3c4... 9f8e7d6...
 
 To keep the changed state instead, `stakrr quit` drops the pending restack like
 `git rebase --quit`: HEAD, the index, files and branches stay as they are, and
-HEAD plus the checkpoint are retained in `refs/stakrr/oplog` (inspect them with
+HEAD plus the checkpoint are retained in the stack's oplog (inspect them with
 `stakrr log`). Its workspace files and lock are preserved. It also works when the checkpoint is corrupt. Afterwards
 `stakrr status` may need `stakrr reset`.
 
@@ -213,7 +245,7 @@ HEAD plus the checkpoint are retained in `refs/stakrr/oplog` (inspect them with
   └ main            ●           base, anchored at init
 ```
 
-- `cut` creates a `stakrr/<name>` branch at a commit boundary on the rolling
+- `cut` creates a `<prefix><name>` branch (`stakrr/<name>` by default) at a commit boundary on the rolling
   branch. the layer holds every commit between the previous boundary and its own
 - it never changes `HEAD`, the index, working files or existing layer branches
 - each cut must advance past the previous boundary and be reachable from the
@@ -226,10 +258,12 @@ HEAD plus the checkpoint are retained in `refs/stakrr/oplog` (inspect them with
 
 |   | command | does |
 | - | --- | --- |
-| ● | `stakrr init --base <branch>` | adopt the current branch as rolling work on top of `<branch>` |
+| ● | `stakrr init --base <branch> [--prefix <p>]` | adopt the current branch as a new stack's rolling work on top of `<branch>` |
 | ● | `stakrr cut <name> [--at <rev>]` | cut the next layer at `<rev>`, the tip by default |
-| ● | `stakrr status` | draw the stack: layers, commit counts, unstacked work |
+| ● | `stakrr status [--json]` | draw the stack: layers, commit counts, unstacked work |
+| ● | `stakrr stacks [--json]` | list every stack with its base, layers, worktrees and pending work |
 | ● | `stakrr reset [--delete-layers]` | forget the stack so it can be re-initialised |
+| ● | `stakrr migrate` | move v0.2 single-stack state under its work branch |
 | ● | `stakrr version` | print the version |
 | ● | `stakrr fix [<cut>] -m <msg>\|--amend` | fold staged changes into a cut and replay what sits above it |
 | ● | `stakrr go <cut>` | switch to a cut's branch to edit it with ordinary commits |
@@ -241,7 +275,7 @@ HEAD plus the checkpoint are retained in `refs/stakrr/oplog` (inspect them with
 | ● | `stakrr quit` | drop a pending restack, leaving HEAD and every branch as they are |
 | ○ | `stakrr submit` | publish review branches, excluding rolling work |
 
-<sub>● shipped · ○ planned for m3</sub>
+<sub>● shipped · ○ planned for m3 · `--stack <name>` works with every command</sub>
 
 Exit codes: 0 success, 1 failure, 2 usage, 3 replay conflict pending, 4 tree not
 clean enough to proceed (dirty, ignored files, or a Git operation running), 5 refs
@@ -254,12 +288,14 @@ Git mutations, publication transactions and recovery behavior.
 
 | ref | holds |
 | --- | --- |
-| `refs/stakrr/state` | versioned `stack.json` commit with base/work, anchor and ordered layers; parents retain anchor/boundaries |
-| `refs/heads/stakrr/*` | layer branches |
-| `refs/stakrr/edit` | v1 active progress with workspace ownership, expected refs, replay and checkout phases |
-| `refs/stakrr/oplog` | completed operation records and retained checkpoints |
-| `refs/stakrr/transaction` | pending ref publication, retaining old/new values until recovery completes |
-| `<git-common-dir>/stakrr.lock` | shared advisory mutation lock |
+| `refs/stakrr/stacks/<work>` | versioned `stack.json` commit with base/work, layer prefix, anchor and ordered layers; parents retain anchor/boundaries |
+| `refs/heads/<prefix><cut>` | layer branches, owned by the manifest that lists them |
+| `refs/stakrr/sessions/<work>` | v1 active progress with workspace ownership, expected refs, replay and checkout phases |
+| `refs/stakrr/oplogs/<work>` | completed operation records and retained checkpoints; kept after `reset` |
+| `refs/stakrr/transactions/<work>` | the stack's pending ref publication, retaining old/new values until recovery completes |
+| `refs/stakrr/transaction` | pending repository-level publication (`migrate`) |
+| `<git-common-dir>/stakrr.lock` | advisory lock: shared by stack commands, exclusive for repository-level ones |
+| `<git-common-dir>/stakrr-locks/<sha256>.lock` | exclusive per-stack lock |
 
 Completed records hold kind, before/after manifests, actual branch movements,
 rescue objects and an explicit history link. Active checkpoints retain execution
@@ -286,20 +322,21 @@ checking that no Git process owns it, then retry.
 
 Outside a managed edit, `status` renders available evidence even when branches are
 missing or history is invalid. Mutations refuse inconsistent state. To start over,
-preserve branches you need outside `stakrr/*`, then reset and reinitialize.
+preserve the layer branches you need, then reset and reinitialize.
 
 ```sh
-stakrr reset --delete-layers  # drop stack state and stakrr/* layer branches
+stakrr reset --delete-layers  # drop stack state and the layers its manifest lists
 stakrr init --base main
 ```
 
 Use `stakrr reset` without `--delete-layers` to drop stack state while keeping
-the layer branches. Those branches must be renamed or removed before `init`
-can succeed.
+the layer branches. They become ordinary branches; cutting the same names again
+needs them renamed or removed first.
 
 `reset` never touches the rolling branch, `HEAD`, the index or the working
 tree, and refuses to delete layers while one of them is checked out in any
-worktree.
+worktree or is another stack's base. Branches the manifest doesn't list are never
+deleted, even under the layer prefix.
 
 ## // roadmap
 
@@ -313,6 +350,9 @@ m1 is complete: cuts record boundaries without rewriting history.
 
 m2 is complete: `fix`, `restack`, conflict continuation, `abort`, `quit`,
 the operation journal, `log` and interrupted ref publication recovery are shipped.
+
+Multiple stacks per repository (`--stack`, `stacks`, per-stack layer prefixes,
+independent locks and sessions, `migrate`) shipped ahead of m3.
 
 m3 will publish review branches and keep stacks current as upstream changes land:
 

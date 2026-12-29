@@ -145,7 +145,7 @@ test "cli: help aligns the command list" {
     try testing.expect(std.mem.indexOf(
         u8,
         help.stdout,
-        "\n  status                               display layers and unstacked commits\n",
+        "\n  status [--json]                      display layers and unstacked commits\n",
     ) != null);
 }
 

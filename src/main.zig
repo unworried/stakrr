@@ -44,6 +44,13 @@ pub fn main(init: std.process.Init) !void {
         .stack_fallback = if (fallback) |name| if (name.len != 0) name else null else null,
     };
 
+    // Completion output is best effort and never reports errors.
+    if (command == .complete) {
+        complete(&git, out, command.complete) catch {};
+        stdout.flush() catch {};
+        return;
+    }
+
     runCommand(&git, out, command) catch |err| {
         stdout.flush() catch {};
         // best effort: a failed diagnosis still reports the original error
@@ -79,6 +86,15 @@ fn runCommand(
             try term.styled(out, .accent, "{s}", .{options.base});
             try stdout.writeByte('\n');
         },
+        .complete => unreachable,
+        .stacks => |options| {
+            var overview = try registry.overview(git);
+            defer overview.deinit();
+            if (options.json) return render.printStacksJson(out, overview);
+            var current = registry.resolve(git) catch null;
+            defer if (current) |*refs| refs.deinit(git.allocator);
+            try render.printStacks(out, overview, if (current) |refs| refs.name else null);
+        },
         .migrate => {
             var result = try migrate.migrate(git);
             defer result.deinit();
@@ -93,7 +109,8 @@ fn runCommand(
                 try stdout.writeAll("after preserving anything you need: git update-ref -d <ref>\n");
             }
         },
-        .status => {
+        .status => |options| {
+            if (options.json) return statusJson(git, out);
             // both views validate the repository before HEAD is read
             if (edit.readStatus(git) catch |err| switch (err) {
                 error.RefTransactionPending => null,
@@ -191,6 +208,45 @@ fn runCommand(
                 .up => "already at top\n",
                 .down => "already at base\n",
             });
+        },
+    }
+}
+
+/// `status --json`: the observed stack and any pending restack, combined.
+fn statusJson(git: *const Git, out: Terminal) !void {
+    var refs = try registry.resolve(git);
+    defer refs.deinit(git.allocator);
+    var session = edit.readStatus(git) catch |err| switch (err) {
+        error.RefTransactionPending, error.InvalidEditSession => null,
+        else => return err,
+    };
+    defer if (session) |*status| status.deinit();
+    var view: ?stack.StackObservation = stack.observeStack(git, &refs) catch |err| switch (err) {
+        error.NotInitialized => if (session == null) return err else null,
+        else => return err,
+    };
+    defer if (view) |*observation| observation.deinit();
+    const current = try git.head();
+    defer if (current) |ref| git.allocator.free(ref);
+    try render.printStatusJson(out, git.allocator, refs.name, view, session, current);
+}
+
+/// Shell completion candidates, one per line: cut names or stack names.
+fn complete(git: *const Git, out: Terminal, target: cli.Completion) !void {
+    switch (target) {
+        .stacks => {
+            var stacks = try registry.index(git);
+            defer stacks.deinit();
+            for (stacks.entries) |entry| try out.writer.print("{s}\n", .{entry.name});
+        },
+        .cuts => {
+            var refs = try registry.resolve(git);
+            defer refs.deinit(git.allocator);
+            var loaded = try stakrr.state_store.load(git, &refs);
+            defer git.allocator.free(loaded.oid);
+            defer loaded.state.deinit();
+            const state = loaded.state.value;
+            for (state.layers) |layer| if (state.layerName(layer.branch.name.bytes)) |name| try out.writer.print("{s}\n", .{name});
         },
     }
 }

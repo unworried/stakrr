@@ -1,2 +1,6 @@
+- m3: `top`/`bottom` and counted `up`/`down` navigation
+- m3: `push` with explicit `--force-with-lease`, layers only
+- m3: `submit` via the `gh` CLI, external `stakrr-<cmd>` subcommands and a post-submit hook
+- m3: `sync` onto the base's upstream and retire landed layers
 - m3: revisit ignored-file handling during replay workspace cleanup
 - m3: refactor tests to have less boilerplate
