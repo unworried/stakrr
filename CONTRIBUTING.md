@@ -90,13 +90,19 @@ release contents change before tagging.
    ```sh
    git cliff --tag vX.Y.Z -o CHANGELOG.md
    ```
-3. merge to `main`, then tag it with a codename and push the tag:
+3. After the squash merge, wait for CI on `main` to pass. With GitHub CLI
+   authenticated, create the annotated tag locally on the merged commit.
    ```sh
-   git tag -a vX.Y.Z -m "stakrr vX.Y.Z - <codename>"
-   git push origin vX.Y.Z
+   git switch main
+   git pull --ff-only origin main
+   ./scripts/release.sh vX.Y.Z "codename"
    ```
+4. Review the tag and run the printed push command to publish it. The script
+   requires a clean checkout matching remote `main`, a matching package version
+   and changelog heading, and an unused tag on both the local repo and origin.
 
-the release workflow checks the tag against `build.zig.zon` and `main`, builds
-the four targets, and publishes them with `SHA256SUMS` and git-cliff notes
+The release workflow checks the tag against `build.zig.zon` and `main`, builds
+the four targets, and runs `version` and `--help` from native archives
+before publishing all four with `SHA256SUMS` and git-cliff notes
 titled `stakrr vX.Y.Z ── <codename>`. preview the notes locally with
 `STAKRR_RELEASE=1 git cliff --unreleased --tag vX.Y.Z --strip all`.
