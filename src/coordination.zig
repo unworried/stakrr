@@ -92,14 +92,26 @@ fn lockTimeout(git: *const Git) !i64 {
     return ms;
 }
 
-/// One `git worktree list` entry. Strings borrow the caller's allocation.
+/// One `git worktree list` entry. Strings borrow `Checkouts.raw`.
 pub const Checkout = struct { path: []const u8, branch: ?[]const u8 = null, bare: bool = false };
 
-/// Every worktree of the repository, main first, parsed from porcelain -z output.
-/// Allocated with the caller's allocator; intended for command arenas.
-pub fn listCheckouts(git: *const Git) ![]Checkout {
+pub const Checkouts = struct {
+    raw: []const u8,
+    items: []Checkout,
+
+    pub fn deinit(self: Checkouts, allocator: std.mem.Allocator) void {
+        allocator.free(self.items);
+        allocator.free(self.raw);
+    }
+};
+
+/// Every worktree of the repository, main first, parsed from porcelain -z
+/// output, which keeps paths containing spaces/newlines unambiguous.
+pub fn listCheckouts(git: *const Git) !Checkouts {
     const raw = try git.outputRaw(&.{ "worktree", "list", "--porcelain", "-z" });
+    errdefer git.allocator.free(raw);
     var checkouts: std.ArrayList(Checkout) = .empty;
+    errdefer checkouts.deinit(git.allocator);
     var fields = std.mem.splitScalar(u8, raw, 0);
     while (fields.next()) |field| {
         if (std.mem.startsWith(u8, field, "worktree ")) {
@@ -110,7 +122,7 @@ pub fn listCheckouts(git: *const Git) ![]Checkout {
             if (std.mem.eql(u8, field, "bare")) last.bare = true;
         }
     }
-    return checkouts.toOwnedSlice(git.allocator);
+    return .{ .raw = raw, .items = try checkouts.toOwnedSlice(git.allocator) };
 }
 
 /// A clean working tree with no Git operation in progress.
@@ -125,7 +137,6 @@ pub fn requireClean(git: *const Git) !void {
     if (status.len != 0) return error.DirtyWorkTree;
 }
 
-/// Worktree porcelain -z keeps paths containing spaces/newlines unambiguous.
 /// Only the caller's actual worktree is exempt; even forced duplicate checkouts
 /// in another worktree are rejected.
 pub fn requireAvailable(git: *const Git, refs: []const []const u8) !void {
@@ -148,29 +159,24 @@ fn requireAvailability(git: *const Git, refs: []const []const u8, allow_current:
     // null in a bare repository, or when invoked inside its Git directory
     const here = try git.toplevel();
     defer if (here) |root| git.allocator.free(root);
-    const worktrees = try git.outputRaw(&.{ "worktree", "list", "--porcelain", "-z" });
-    defer git.allocator.free(worktrees);
-    var fields = std.mem.splitScalar(u8, worktrees, 0);
-    var own = false;
-    var first = true;
-    while (fields.next()) |field| {
-        if (std.mem.startsWith(u8, field, "worktree ")) {
-            own = if (here) |root| std.mem.eql(u8, root, field[9..]) else false;
-            // Git lists main first, but a separate Git directory can make its
-            // displayed path differ from the actual working tree root.
-            if (first and !own and here != null) {
-                const private = try git.gitDir();
-                defer git.allocator.free(private);
-                const common = try git.commonDir();
-                defer git.allocator.free(common);
-                own = std.mem.eql(u8, private, common);
-            }
-            first = false;
-        } else if ((!own or !allow_current) and std.mem.startsWith(u8, field, "branch ")) {
-            for (refs) |ref| {
-                if (std.mem.eql(u8, ref, field[7..]))
-                    return if (own) error.LayerCheckedOut else error.BranchOccupied;
-            }
+    const checkouts = try listCheckouts(git);
+    defer checkouts.deinit(git.allocator);
+    for (checkouts.items, 0..) |checkout, i| {
+        var own = if (here) |root| std.mem.eql(u8, root, checkout.path) else false;
+        // Git lists main first, but a separate Git directory can make its
+        // displayed path differ from the actual working tree root.
+        if (i == 0 and !own and here != null) {
+            const private = try git.gitDir();
+            defer git.allocator.free(private);
+            const common = try git.commonDir();
+            defer git.allocator.free(common);
+            own = std.mem.eql(u8, private, common);
+        }
+        if (own and allow_current) continue;
+        const branch = checkout.branch orelse continue;
+        for (refs) |ref| {
+            if (std.mem.eql(u8, ref, branch))
+                return if (own) error.LayerCheckedOut else error.BranchOccupied;
         }
     }
 }

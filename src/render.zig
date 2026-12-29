@@ -240,7 +240,7 @@ pub fn printStacks(out: Terminal, overview: registry.Overview, current: ?[]const
     var width: usize = 0;
     for (overview.stacks) |summary| width = @max(width, summary.name.len + 3);
     for (overview.stacks) |summary| {
-        const selected = if (current) |name| std.mem.eql(u8, name, summary.name) else false;
+        const selected = isCurrent(current, summary.name);
         try w.writeAll("  ");
         try term.styled(out, if (selected) .accent else .dim, "{s}", .{if (selected) "▸" else " "});
         try w.print(" {s}", .{summary.name});

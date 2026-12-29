@@ -3,6 +3,7 @@ const std = @import("std");
 const Io = std.Io;
 const Git = @import("git.zig").Git;
 const RefUpdate = @import("git_types.zig").RefUpdate;
+const RefName = @import("git_types.zig").RefName;
 const stdout_limit = 16 * 1024 * 1024;
 const stderr_limit = 64 * 1024;
 
@@ -98,17 +99,19 @@ fn inputRefTransaction(self: *const Git, message: []const u8, data: []const u8, 
             return error.StreamTooLong;
         if (!decided and std.mem.endsWith(u8, stdout, "prepare: ok\n")) {
             try input_task.await(self.io);
-            for (updates) |update| {
-                const name = switch (update) {
-                    inline else => |ref| ref.name,
-                };
-                self.requireDirectRef(name) catch |err| {
-                    if (err == error.SymbolicRef) {
-                        rejection = try std.fmt.allocPrint(self.allocator, "cannot publish symbolic ref {s}; managed refs must be direct", .{name.bytes});
-                    } else validation_error = err;
+            const names = try self.allocator.alloc(RefName, updates.len);
+            defer self.allocator.free(names);
+            for (updates, names) |update, *name| name.* = switch (update) {
+                inline else => |ref| ref.name,
+            };
+            const states = try self.allocator.alloc(Git.RefState, updates.len);
+            defer self.allocator.free(states);
+            if (self.readRefStates(names, states)) {
+                for (names, states) |name, state| if (state == .symbolic) {
+                    rejection = try std.fmt.allocPrint(self.allocator, "cannot publish symbolic ref {s}; managed refs must be direct", .{name.bytes});
                     break;
                 };
-            }
+            } else |err| validation_error = err;
             const command = if (rejection != null or validation_error != null) "abort\n" else "commit\n";
             try child.stdin.?.writeStreamingAll(self.io, command);
             child.stdin.?.close(self.io);

@@ -24,6 +24,23 @@ const Intent = struct {
 };
 const Loaded = struct { oid: Oid, intent: Intent, updates: []const RefUpdate };
 
+/// The refs a saved intent writes, read leniently for ownership checks:
+/// verify-only entries (an init's base, a cut's other layers) claim nothing,
+/// and an unreadable intent claims no refs. Names borrow the allocator `a`.
+pub fn writtenRefs(a: std.mem.Allocator, raw: []const u8) ![]const []const u8 {
+    const Probe = struct { changes: []const struct { name: []const u8, old: ?[]const u8 = null, new: ?[]const u8 = null } };
+    const parsed = std.json.parseFromSlice(Probe, a, raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return &.{},
+    };
+    var written: std.ArrayList([]const u8) = .empty;
+    for (parsed.value.changes) |change| {
+        const verify = if (change.old) |old| (if (change.new) |new| std.mem.eql(u8, old, new) else false) else change.new == null;
+        if (!verify) try written.append(a, change.name);
+    }
+    return written.toOwnedSlice(a);
+}
+
 pub fn transact(mutation: *const Mutation, options: types.PublishOptions) !void {
     var arena = std.heap.ArenaAllocator.init(mutation.repo().allocator);
     defer arena.deinit();
@@ -113,7 +130,7 @@ pub fn recover(mutation: *const Mutation) !bool {
 
 fn recoveryPolicy(git: *const Git, intent: Intent) !types.CurrentBranchPolicy {
     const branch = intent.current_branch orelse return .forbid;
-    const owner = try git.path(&.{ "rev-parse", "--absolute-git-dir" });
+    const owner = try git.gitDir();
     if (!std.mem.eql(u8, owner, intent.owner.?)) return .forbid;
     return .{ .allow = try types.BranchRef.init(branch) };
 }
@@ -232,6 +249,13 @@ fn save(git: *const Git, label: []const u8, changes: []const Change, policy: typ
         if (change.old) |oid| try objects.append(git.allocator, oid);
         if (change.new) |oid| try objects.append(git.allocator, oid);
     }
+    // Types of the listed objects in one process; tag targets found below
+    // are looked up one at a time.
+    var kinds: std.StringHashMapUnmanaged([]const u8) = .empty;
+    {
+        const listed = try git.readObjectTypes(objects.items);
+        for (objects.items, listed) |oid, kind| if (kind) |name| try kinds.put(git.allocator, oid, name);
+    }
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     var parents: std.ArrayList([]const u8) = .empty;
     var entries: std.ArrayList(Git.TreeEntry) = .empty;
@@ -240,7 +264,7 @@ fn save(git: *const Git, label: []const u8, changes: []const Change, policy: typ
     while (i < objects.items.len) : (i += 1) {
         const oid = objects.items[i];
         if ((try seen.getOrPut(git.allocator, oid)).found_existing) continue;
-        const kind = try git.output(&.{ "cat-file", "-t", oid });
+        const kind = kinds.get(oid) orelse try git.output(&.{ "cat-file", "-t", oid });
         if (std.mem.eql(u8, kind, "commit")) {
             try parents.append(git.allocator, oid);
         } else if (std.mem.eql(u8, kind, "tag")) {
@@ -265,7 +289,7 @@ fn save(git: *const Git, label: []const u8, changes: []const Change, policy: typ
         .changes = changes,
         .tags = tags.items,
         .current_branch = if (allowed) |branch| branch.name.bytes else null,
-        .owner = if (allowed != null) try git.path(&.{ "rev-parse", "--absolute-git-dir" }) else null,
+        .owner = if (allowed != null) try git.gitDir() else null,
     };
     const metadata = try git.writeBlob(try std.json.Stringify.valueAlloc(git.allocator, intent, .{}));
     try entries.append(git.allocator, .{ .name = "transaction.json", .oid = metadata });
