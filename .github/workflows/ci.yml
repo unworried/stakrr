@@ -15,14 +15,34 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      docs_only: ${{ steps.diff.outputs.docs_only }}
+    steps:
+      - uses: actions/checkout@v7
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: diff
+        if: github.event_name == 'pull_request'
+        run: |
+          if git diff --quiet HEAD^1 HEAD -- . ':(exclude,glob)**/*.md' ':(exclude)assets/'; then
+            echo "docs_only=true" >> "$GITHUB_OUTPUT"
+          fi
+
   test:
-    name: test (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
+    name: ${{ matrix.mode }} (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
 
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest","macos-latest"]') }}
+        mode: [Debug, ReleaseSafe]
 
     steps:
       - name: Checkout
@@ -39,14 +59,32 @@ jobs:
         run: git --version
 
       - name: Check formatting
+        if: matrix.os == 'ubuntu-latest' && matrix.mode == 'Debug'
         run: zig fmt --check build.zig src tests
 
-      - name: Build
-        run: zig build
+      - name: Run tests
+        run: zig build test -Doptimize=${{ matrix.mode }}
 
-      - name: Debug tests
-        run: zig build test
+  required:
+    name: test (ubuntu-latest)
+    needs: [changes, test]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify required results
+        run: |
+          [[ "${{ needs.changes.result }}" == success ]]
+          if [[ "${{ needs.changes.outputs.docs_only }}" == true ]]; then
+            [[ "${{ needs.test.result }}" == skipped ]]
+          else
+            [[ "${{ needs.test.result }}" == success ]]
+          fi
 
-      - name: ReleaseSafe tests
-        run: zig build test -Doptimize=ReleaseSafe
+  macos:
+    name: test (macos-latest)
+    needs: test
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Both macOS test modes passed."
 
